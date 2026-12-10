@@ -77,27 +77,56 @@ def on_go_analysis_click(code):
 # ==========================================
 CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'krx_cache.csv')
 
+def _fetch_naver_krx_listing(headers, max_pages=12):
+    """네이버 증권 모바일 시가총액 API를 통한 KRX(KOSPI/KOSDAQ) 실시간 종목·시총 백업 조회"""
+    rows = []
+    for market in ('KOSPI', 'KOSDAQ'):
+        for page in range(1, max_pages + 1):
+            url = f"https://m.stock.naver.com/api/stocks/marketValue/{market}?page={page}&pageSize=100"
+            r = requests.get(url, headers=headers, timeout=4)
+            if r.status_code != 200:
+                break
+            data = r.json()
+            stocks = data.get('stocks') or []
+            if not stocks:
+                break
+            for item in stocks:
+                if item.get('stockEndType') not in (None, 'stock'):
+                    continue
+                code = str(item.get('itemCode', '')).strip().zfill(6)
+                name = str(item.get('stockName', '')).strip()
+                if not code or not name:
+                    continue
+                raw_cap = item.get('marketValueRaw')
+                if raw_cap is not None and str(raw_cap).isdigit():
+                    marcap = int(raw_cap)
+                else:
+                    mv_txt = str(item.get('marketValue', '0')).replace(',', '').strip()
+                    marcap = int(float(mv_txt) * 1e8) if mv_txt.replace('.', '', 1).isdigit() else 0
+                stop_code = str((item.get('tradeStopType') or {}).get('code', '1'))
+                dept = '정지' if stop_code != '1' else ''
+                rows.append({
+                    'Code': code,
+                    'Name': name,
+                    'Market': market,
+                    'Marcap': marcap,
+                    'Dept': dept,
+                })
+            total_count = int(data.get('totalCount') or 0)
+            if total_count and page * 100 >= total_count:
+                break
+    if not rows:
+        return pd.DataFrame()
+    df_naver = pd.DataFrame(rows).drop_duplicates(subset=['Code'], keep='first')
+    return df_naver
+
+
 @st.cache_data(ttl=86400)
 def get_krx_data():
     today = datetime.now()
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-    
-    # 0. FinanceDataReader 정규 함수 최우선 시도 (공식 KRX 시가총액 데이터)
-    try:
-        df_fdr = fdr.StockListing('KRX')
-        if not df_fdr.empty and 'Marcap' in df_fdr.columns and pd.to_numeric(df_fdr['Marcap'], errors='coerce').gt(0).any():
-            df_fdr['Code'] = df_fdr['Code'].astype(str).str.zfill(6)
-            cols = ['Code', 'Name', 'Market', 'Marcap'] + (['Dept'] if 'Dept' in df_fdr.columns else [])
-            res = df_fdr[cols].copy()
-            try:
-                res.to_csv(CACHE_FILE, index=False)
-            except Exception:
-                pass
-            return res
-    except Exception:
-        pass
 
-    # 1. GitHub 캐시 (오늘부터 과거 14일 역추적하여 존재하는 최신 파일 로드)
+    # 1. GitHub 캐시 (오늘부터 과거 14일 역추적 — 전종목 시가총액·부서 포함, 단일 HTTP 요청)
     for i in range(14):
         dt_str = (today - timedelta(days=i)).strftime('%Y-%m-%d')
         url = f'https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/refs/heads/master/data/listing/krx/{dt_str}.csv'
@@ -115,8 +144,35 @@ def get_krx_data():
                     return df[cols_save]
         except Exception:
             continue
-            
-    # 2. 로컬 디스크 캐시 파일 로드 (오프라인/네트워크 장애 대비 최우선 백업)
+
+    # 2. 네이버 증권 모바일 실시간 시총 API (API 키 불필요한 실시간 백업)
+    try:
+        df_naver = _fetch_naver_krx_listing(headers)
+        if not df_naver.empty and pd.to_numeric(df_naver['Marcap'], errors='coerce').gt(0).any():
+            try:
+                df_naver.to_csv(CACHE_FILE, index=False)
+            except Exception:
+                pass
+            return df_naver
+    except Exception:
+        pass
+
+    # 3. FinanceDataReader 정규 함수 (KRX 공식 엔드포인트 복구 시 자동 작동)
+    try:
+        df_fdr = fdr.StockListing('KRX')
+        if not df_fdr.empty and 'Marcap' in df_fdr.columns and pd.to_numeric(df_fdr['Marcap'], errors='coerce').gt(0).any():
+            df_fdr['Code'] = df_fdr['Code'].astype(str).str.zfill(6)
+            cols = ['Code', 'Name', 'Market', 'Marcap'] + (['Dept'] if 'Dept' in df_fdr.columns else [])
+            res = df_fdr[cols].copy()
+            try:
+                res.to_csv(CACHE_FILE, index=False)
+            except Exception:
+                pass
+            return res
+    except Exception:
+        pass
+
+    # 4. 로컬 디스크 캐시 파일 로드 (오프라인/네트워크 장애 대비 백업)
     if os.path.exists(CACHE_FILE):
         try:
             df_local = pd.read_csv(CACHE_FILE, dtype={'Code': str})
@@ -127,7 +183,7 @@ def get_krx_data():
         except Exception:
             pass
 
-    # 3. 한국거래소 KIND 공식 상장회사 목록 다운로드 (100% 실시간 작동)
+    # 5. 한국거래소 KIND 공식 상장회사 목록 다운로드 + 로컬 시가총액 병합
     try:
         url = 'http://kind.krx.co.kr/corpgeneral/corpList.do?method=download&searchType=13'
         r = requests.get(url, headers=headers, timeout=5)
@@ -538,7 +594,9 @@ def scan_200_pullback(top_n=200):
     def check_stock(row_data):
         name, code = row_data['Name'], row_data['Code']
         df = fdr.DataReader(code, start=start_date_str)
-        if df.empty or len(df) < 210:
+        if df.empty:
+            raise ValueError('시세 응답이 비어 있습니다.')
+        if len(df) < 210:
             return None
         if "MA200_PULLBACK" not in current_setups(df):
             return None
@@ -569,7 +627,11 @@ def scan_200_pullback(top_n=200):
                 if res:
                     found_stocks.append(res)
             except Exception as exc:
-                errors.append({'종목코드': stock['Code'], '종목명': stock['Name'], '오류': type(exc).__name__})
+                errors.append({
+                    '종목코드': stock['Code'],
+                    '종목명': stock['Name'],
+                    '오류': str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                })
             completed += 1
             progress_bar.progress(completed / total, text=f"📡 고속 병렬 스캔 중... ({completed}/{total})")
 
@@ -1058,20 +1120,20 @@ elif app_menu == "💎 세력 매집 급등전야 포착":
 
             **📐 Phase 2. 가격 위치 및 이평선 수렴 조건**
             - **장기 바닥권**: 현재 종가가 최근 1년(250영업일) 최저가 대비 **+40%~+45% 이하** (고점 설거지 패턴 원천 차단)
-            - **이평선 수렴**: 20일선(MA20)과 60일선(MA60) 이격도 **±6% 이내** 극도 밀집 (에너지 응축)
-            - **기간 변동폭 억제**: 최근 20영업일(1개월) 누적 주가 등락률 **엄격 -5%~+10%, 후보 -5%~+12% 이내** 횡보 (시세 분출 직전)
+            - **이평선 수렴**: 20일선(MA20)과 60일선(MA60) 이격도 **±6%~6.5% 이내** 극도 밀집 (에너지 응축)
+            - **기간 변동폭 억제**: 최근 20영업일 누적 등락률 **엄격 -5%~+10%, 후보 -5%~+12%** 및 기간 내 고저 변동폭 **30%~35% 이내** (급등락 설거지 차단)
             """)
         with col_p2:
             st.markdown("""
             **🌋 Phase 3. 거래량 폭증 및 매집봉 감지**
-            - **평균 거래량 유지**: 최근 20영업일 평균 거래량이 직전 60영업일 대비 유지 (수급 이탈 방지)
+            - **평균 거래량 유지**: 최근 20영업일 평균 거래량이 직전 60영업일 대비 유지 (거래정지 해제 직후 제외)
             - **매집봉 조건**: 최근 20영업일 이내 아래 조건을 만족하는 일봉이 발생:
               1. 당일 거래량이 직전 20일 평균 거래량 대비 **250%~300% 이상** 폭증
-              2. 종가가 시가보다 높거나 같은 양봉(또는 윗꼬리 도지), 장대 음봉 제외
+              2. 전일 대비 **갭하락(-1% 이상) 투매가 아닌** 양봉(또는 윗꼬리 도지)
               3. **가격 방어**: 매집봉 발생 이후 현재까지 종가가 해당 매집봉의 저가를 단 한 번도 하회하지 않을 것
 
             **🏦 Phase 4. 메이저 수급 가점 (선택적 가중치)**
-            - 최근 20영업일 기준 **외국인 + 기관(사모펀드 포함) 합산 순매수**가 양수(+)인 종목에 `🔥 수급 일치` 배지 부여 및 상위 랭킹 정렬
+            - 최근 20영업일 기준 **외국인 + 기관(사모펀드 포함) 합산 순매수**가 양수(+)인 종목에 `🔥 수급 일치` 배지 부여 및 **시가총액 대비 추정 순매수 금액 비율** 기준 상위 정렬
             """)
 
     c_opt1, c_opt2 = st.columns(2)
@@ -1221,20 +1283,47 @@ elif app_menu == "🎯 200일선 눌림목 포착":
     st.subheader("🎯 200일선 철벽 방어 우량주 스캐너")
     st.markdown("대형 우량주의 장기 우상향 추세(MA200) 속 200일선 핵심 지지 및 5일선 골든크로스 반등 종목을 찾아냅니다.")
     scan_lim = st.selectbox("스캔 범위 설정 (시총 상위)", [100, 200, 300], index=1)
+    ma200_cache_key = "ma200_scan_results_v1"
     if st.button("🚀 스캐너 작동", type="primary", use_container_width=True):
-        res_df = scan_200_pullback(top_n=scan_lim)
+        st.session_state.pop(ma200_cache_key, None)
+        st.session_state[ma200_cache_key] = scan_200_pullback(top_n=scan_lim)
+
+    if ma200_cache_key in st.session_state:
+        res_df = st.session_state[ma200_cache_key]
         st.divider()
         scan_summary = res_df.attrs.get('scan_summary', {})
         if scan_summary:
             st.caption(f"스캔 대상 {scan_summary['total']}개 · 조회/분석 성공 {scan_summary['succeeded']}개 · 실패 {scan_summary['failed']}개")
             if scan_summary['failed']:
                 st.warning('일부 종목 조회에 실패했습니다. 실패한 종목은 결과에서 제외됩니다.')
+                with st.expander('조회/분석 실패 종목 확인'):
+                    st.dataframe(pd.DataFrame(scan_summary['errors']), hide_index=True)
         if not res_df.empty:
             st.success(f"🎉 {len(res_df)}개의 종목을 포착했습니다.")
-            if '현재가' in res_df.columns:
-                res_df['현재가'] = res_df['현재가'].apply(lambda x: f"{x:,} 원" if isinstance(x, (int, float)) else str(x))
-            if '200일선' in res_df.columns:
-                res_df['200일선'] = res_df['200일선'].apply(lambda x: f"{x:,} 원" if isinstance(x, (int, float)) else str(x))
-            st.dataframe(res_df, use_container_width=True, hide_index=True)
+            disp_df = res_df.copy()
+            if '현재가' in disp_df.columns:
+                disp_df['현재가'] = disp_df['현재가'].apply(lambda x: f"{x:,} 원" if isinstance(x, (int, float)) else str(x))
+            if '200일선' in disp_df.columns:
+                disp_df['200일선'] = disp_df['200일선'].apply(lambda x: f"{x:,} 원" if isinstance(x, (int, float)) else str(x))
+            st.dataframe(disp_df, use_container_width=True, hide_index=True)
+
+            if '종목코드' in res_df.columns and '종목명' in res_df.columns:
+                st.markdown("#### 🔎 포착 종목 정밀 차트 즉시 열람")
+                c_sel2, c_go2 = st.columns([0.75, 0.25])
+                with c_sel2:
+                    sel_200 = st.selectbox(
+                        "종목 선택",
+                        options=res_df['종목코드'].tolist(),
+                        format_func=lambda c: f"{res_df[res_df['종목코드']==c]['종목명'].iloc[0]} ({c})",
+                        key="sel_ma200_stock"
+                    )
+                with c_go2:
+                    st.button(
+                        "📊 해당 종목 분석하기",
+                        key="btn_go_ma200_analysis",
+                        on_click=on_go_analysis_click,
+                        args=(sel_200,),
+                        use_container_width=True
+                    )
         else:
             st.warning("조건에 일치하는 종목이 없습니다.")

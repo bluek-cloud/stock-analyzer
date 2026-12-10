@@ -67,9 +67,9 @@ def filter_universe_candidates(krx_df, scan_scope=500):
     ex_pattern = '|'.join(map(re.escape, exclude_keywords)) + r'|^(?:' + '|'.join(map(re.escape, fund_brands)) + r')\s'
     df = df[~df['Name'].str.contains(ex_pattern, case=False, na=False)]
 
-    # 4. 관리종목 / 투자주의환기종목 제외
+    # 4. 관리종목 / 투자주의환기종목 / 거래정지종목 제외
     if 'Dept' in df.columns:
-        df = df[~df['Dept'].fillna('').astype(str).str.contains('관리|환기', na=False)]
+        df = df[~df['Dept'].fillna('').astype(str).str.contains('관리|환기|정지', na=False)]
     managed_name_pattern = r'\(관리\)|\(환기\)|\(경고\)|\(주의\)|\(위험\)|\(정지\)'
     df = df[~df['Name'].str.contains(managed_name_pattern, regex=True, na=False)]
 
@@ -150,7 +150,9 @@ def evaluate_stock_accumulation_df(df, code="", name="", marcap=0, min_accum_can
     # 3-1. 평균 거래량 대비: 최근 20영업일 평균 거래량이 직전 60영업일 대비 유지 확인
     vol_20 = float(df['Volume'].iloc[-20:].mean())
     vol_prev_60 = float(df['Volume'].iloc[-80:-20].mean()) if len(df) >= 80 else float(df['Volume'].iloc[:-20].mean())
-    vol_growth = (vol_20 / (vol_prev_60 + 1e-10)) * 100
+    if vol_prev_60 <= 0:
+        return None
+    vol_growth = (vol_20 / vol_prev_60) * 100
 
     # 3-2. 매집봉 조건 (최근 20영업일 이내 최소 N회 이상)
     accum_candles = []
