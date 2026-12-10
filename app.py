@@ -1151,8 +1151,9 @@ elif app_menu == "💎 세력 매집 급등전야 포착":
               2. 전일 대비 **갭하락(-1% 이상) 투매가 아닌** 양봉(또는 윗꼬리 도지)
               3. **가격 방어**: 매집봉 발생 이후 현재까지 종가가 해당 매집봉의 저가를 단 한 번도 하회하지 않을 것
 
-            **🏦 Phase 4. 메이저 수급 가점 (선택적 가중치)**
-            - 최근 20영업일 기준 **외국인 + 기관(사모펀드 포함) 합산 순매수**가 양수(+)인 종목에 `🔥 수급 일치` 배지 부여 및 **시가총액 대비 추정 순매수 금액 비율** 기준 상위 정렬
+            **🏦 Phase 4. 메이저 수급 강도·지속성 검증**
+            - **유의미 수급 기준**: 20영업일 합산 순매수 **3억 원↑**(또는 시총 0.1%↑)이며, 쌍끌이는 외인·기관 각 **1억 원↑**(또는 시총 0.03%↑) 충족 시 `💎 쌍끌이`/`🔥 수급 일치` 부여 (소액 양수는 `⚪ 수급 미미`)
+            - **최근 5일 이탈 차단**: 20일 누적이 양수여도 최근 5영업일 합산이 순매도 전환 시 `⚠️ 수급 이탈 주의`로 경고 및 최상단 제외
             """)
 
     c_opt1, c_opt2 = st.columns(2)
@@ -1232,6 +1233,7 @@ elif app_menu == "💎 세력 매집 급등전야 포착":
             # 테이블 표시용 복사본
             display_df = df_results.copy()
             has_amt_col = 'smart_money_amount_eok' in display_df.columns
+            has_recent5_col = 'recent5_amount_eok' in display_df.columns
             rename_map = {
                 'badge': '수급 판정',
                 'name': '종목명',
@@ -1248,6 +1250,8 @@ elif app_menu == "💎 세력 매집 급등전야 포착":
             }
             if has_amt_col:
                 rename_map['smart_money_amount_eok'] = '추정순매수금'
+            if has_recent5_col:
+                rename_map['recent5_amount_eok'] = '최근5일 수급'
             display_df = display_df.rename(columns=rename_map)
 
             display_df['현재가'] = display_df['현재가'].apply(lambda x: f"{x:,} 원")
@@ -1260,6 +1264,8 @@ elif app_menu == "💎 세력 매집 급등전야 포착":
             display_df['합산순매수'] = display_df['합산순매수'].apply(lambda x: "미확인" if pd.isna(x) else f"{x:+,.0f} 주")
             if has_amt_col:
                 display_df['추정순매수금'] = display_df['추정순매수금'].apply(lambda x: "미확인" if pd.isna(x) else f"{x:+,.1f} 억")
+            if has_recent5_col:
+                display_df['최근5일 수급'] = display_df['최근5일 수급'].apply(lambda x: "미확인" if pd.isna(x) else f"{x:+,.1f} 억")
 
             cols_order = [
                 '수급 판정', '종목명', '종목코드', '현재가',
@@ -1268,6 +1274,8 @@ elif app_menu == "💎 세력 매집 급등전야 포착":
             ]
             if has_amt_col:
                 cols_order.append('추정순매수금')
+            if has_recent5_col:
+                cols_order.append('최근5일 수급')
             cols_order.extend(['외인순매수(20일)', '기관순매수(20일)'])
             st.dataframe(display_df[cols_order], use_container_width=True, hide_index=True)
 

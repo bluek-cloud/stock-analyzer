@@ -7,9 +7,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import FinanceDataReader as fdr
 from setup_signals import normalize_price_data
 
-def get_investor_net_buys(code):
+def get_investor_net_buys(code, include_recent=False):
     """
-    네이버 증권 모바일 API를 통해 최근 20영업일 외국인/기관(사모펀드 포함) 순매수 수량 조회
+    네이버 증권 모바일 API를 통해 최근 20영업일(및 선택 시 최근 5영업일) 외국인/기관(사모펀드 포함) 순매수 수량 조회
     """
     try:
         url = f"https://m.stock.naver.com/api/stock/{code}/trend?pageSize=20"
@@ -20,11 +20,18 @@ def get_investor_net_buys(code):
             if isinstance(data, list) and len(data) >= 20:
                 frgn_sum = 0
                 inst_sum = 0
-                for row in data[:20]:
-                    f_val = str(row['foreignerPureBuyQuant']).replace(',', '')
-                    i_val = str(row['organPureBuyQuant']).replace(',', '')
-                    frgn_sum += int(f_val)
-                    inst_sum += int(i_val)
+                frgn_5 = 0
+                inst_5 = 0
+                for idx, row in enumerate(data[:20]):
+                    f_val = int(str(row['foreignerPureBuyQuant']).replace(',', ''))
+                    i_val = int(str(row['organPureBuyQuant']).replace(',', ''))
+                    frgn_sum += f_val
+                    inst_sum += i_val
+                    if idx < 5:
+                        frgn_5 += f_val
+                        inst_5 += i_val
+                if include_recent:
+                    return frgn_sum, inst_sum, (frgn_sum + inst_sum), frgn_5, inst_5, (frgn_5 + inst_5)
                 return frgn_sum, inst_sum, (frgn_sum + inst_sum)
     except Exception:
         pass
@@ -208,28 +215,57 @@ def evaluate_stock_accumulation_df(df, code="", name="", marcap=0, min_accum_can
         return None
 
     # -------------------------------------------------------------
-    # Phase 4. 수급 가점 (외국인 + 기관 순매수 조회)
+    # Phase 4. 수급 가점 (외국인 + 기관 20일 규모 및 최근 5일 지속성 검증)
     # -------------------------------------------------------------
     frgn_sum, inst_sum, total_smart_money = (None, None, None)
+    frgn_5, inst_5, total_5 = (None, None, None)
     badge = "⚪ 수급 미확인"
     has_smart_money = False
 
-    investor_data = get_investor_net_buys(code) if check_investor and code else None
+    investor_data = None
+    if check_investor and code:
+        try:
+            investor_data = get_investor_net_buys(code, include_recent=True)
+        except TypeError:
+            investor_data = get_investor_net_buys(code)
+
     smart_money_amount_eok = None
     smart_money_marcap_pct = None
+    recent5_amount_eok = None
     if investor_data is not None:
-        frgn_sum, inst_sum, total_smart_money = investor_data
-        has_smart_money = total_smart_money > 0
-        smart_money_amount_eok = round((total_smart_money * cur_close) / 1e8, 1)
+        if len(investor_data) >= 6:
+            frgn_sum, inst_sum, total_smart_money, frgn_5, inst_5, total_5 = investor_data[:6]
+        else:
+            frgn_sum, inst_sum, total_smart_money = investor_data[:3]
+
+        frgn_amt = frgn_sum * cur_close
+        inst_amt = inst_sum * cur_close
+        total_amt = total_smart_money * cur_close
+        smart_money_amount_eok = round(total_amt / 1e8, 1)
         if marcap and marcap > 0:
-            smart_money_marcap_pct = round((total_smart_money * cur_close) / marcap * 100, 2)
-        if frgn_sum > 0 and inst_sum > 0:
-            badge = "💎 외인·기관 쌍끌이"
-        elif total_smart_money > 0:
-            badge = "🔥 수급 일치"
-        elif inst_sum > 0:
+            smart_money_marcap_pct = round(total_amt / marcap * 100, 2)
+        if total_5 is not None:
+            recent5_amount_eok = round((total_5 * cur_close) / 1e8, 1)
+
+        is_meaningful_total = (total_amt >= 3e8) or (marcap and marcap > 0 and total_amt >= 1e8 and (total_amt / marcap) >= 0.001)
+        is_meaningful_frgn = (frgn_amt >= 1e8) or (marcap and marcap > 0 and frgn_amt >= 5e7 and (frgn_amt / marcap) >= 0.0003)
+        is_meaningful_inst = (inst_amt >= 1e8) or (marcap and marcap > 0 and inst_amt >= 5e7 and (inst_amt / marcap) >= 0.0003)
+
+        if total_smart_money > 0 and total_5 is not None and total_5 < 0:
+            has_smart_money = False
+            badge = "⚠️ 수급 이탈 주의 (최근 5일 매도)"
+        elif total_smart_money > 0 and not is_meaningful_total:
+            has_smart_money = False
+            badge = "⚪ 수급 미미 (소액)"
+        elif total_smart_money > 0 and is_meaningful_total:
+            has_smart_money = True
+            if is_meaningful_frgn and is_meaningful_inst:
+                badge = "💎 외인·기관 쌍끌이"
+            else:
+                badge = "🔥 수급 일치"
+        elif is_meaningful_inst:
             badge = "🔶 기관 순매수"
-        elif frgn_sum > 0:
+        elif is_meaningful_frgn:
             badge = "🔷 외인 순매수"
         else:
             badge = "⚪ 외인·기관 순매수 없음"
@@ -252,6 +288,8 @@ def evaluate_stock_accumulation_df(df, code="", name="", marcap=0, min_accum_can
         'total_smart_money': total_smart_money,
         'smart_money_amount_eok': smart_money_amount_eok,
         'smart_money_marcap_pct': smart_money_marcap_pct,
+        'recent5_smart_money': total_5,
+        'recent5_amount_eok': recent5_amount_eok,
         'has_smart_money': has_smart_money,
         'investor_data_available': investor_data is not None,
         'badge': badge
