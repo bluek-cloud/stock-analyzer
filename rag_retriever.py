@@ -84,6 +84,11 @@ def retrieve_relevant_knowledge(market_context, top_k=3):
         query_weights['추세'] = 4.0
         query_weights['밴드 워킹'] = 4.0
         query_weights['눌림목'] = 4.0
+    elif "조정" in regime:
+        query_weights['눌림목'] = 5.0
+        query_weights['조정'] = 4.0
+        query_weights['추세'] = 4.0
+        query_weights['히든'] = 3.0
     elif "약세" in regime:
         query_weights['역배열'] = 5.0
         query_weights['하락'] = 4.0
@@ -107,7 +112,17 @@ def retrieve_relevant_knowledge(market_context, top_k=3):
             query_weights['장악형'] = 5.0
         elif "교수형" in p:
             query_weights['교수형'] = 5.0
+            query_weights['아랫꼬리'] = 4.0
+        elif "유성형" in p:
+            query_weights['유성형'] = 5.0
             query_weights['윗꼬리'] = 4.0
+
+    if market_context.get('is_bull_trap'):
+        query_weights['불트랩'] = 5.0
+        query_weights['윗꼬리'] = 4.0
+    if market_context.get('is_bear_trap'):
+        query_weights['베어트랩'] = 5.0
+        query_weights['아랫꼬리'] = 4.0
 
     if market_context.get('is_falling_knife'):
         query_weights['손절'] = 6.0

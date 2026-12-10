@@ -182,6 +182,26 @@ def generate_rag_analyst_report(stock_info, market_context, api_key=None):
     _, matched_stats = match_current_setup(market_context)
     backtest_text = format_stats_for_llm(matched_stats)
 
+    currency = stock_info.get('currency', '원')
+    decimals = stock_info.get('decimals', 0 if currency == '원' else 2)
+
+    def _fmt_price(val):
+        if val is None:
+            return '미산출'
+        return f"{val:,.{decimals}f} {currency}"
+
+    def _fmt_num(val, fmt='.1f'):
+        if val is None:
+            return '미산출'
+        return format(val, fmt)
+
+    sup_val = stock_info.get('support', 0)
+    res_val = stock_info.get('resistance', 0)
+    sup_str = '신저가(지지선 미확인)' if sup_val == 0 else _fmt_price(sup_val)
+    res_str = '신고가(저항 없음)' if res_val == 0 else _fmt_price(res_val)
+    weekly_bull = stock_info.get('weekly_bullish', market_context.get('weekly_bullish'))
+    mtf_str = '상승 추세' if weekly_bull is True else ('하락/조정 추세' if weekly_bull is False else '미확인')
+
     # 3. 프롬프트 구성
     prompt = f"""
 당신은 20년 경력의 월스트리트 헤지펀드 수석 기술적 분석가(Chief Technical Analyst)입니다.
@@ -190,19 +210,23 @@ def generate_rag_analyst_report(stock_info, market_context, api_key=None):
 ---
 ### 1. 종목 정량 분석 데이터:
 - 종목명/코드: {stock_info.get('name', '미상')} ({stock_info.get('code', '-')})
-- 현재가: {stock_info.get('current_price', '-')} {stock_info.get('currency', '원')}
+- 현재가: {_fmt_price(stock_info.get('current_price'))} (시가: {_fmt_price(stock_info.get('open'))}, 고가: {_fmt_price(stock_info.get('high'))}, 저가: {_fmt_price(stock_info.get('low'))})
 - 퀀트 종합 스코어: {stock_info.get('quant_score', 0)} / 100점
-- 분석 봉 주기: {'일봉' if market_context.get('is_short_term', True) else '주봉'}
+- 분석 봉 주기: {'일봉' if market_context.get('is_short_term', True) else '주봉'} (상위 주봉 MTF 추세: {mtf_str})
 - 확정된 시장 국면(Regime): {market_context.get('regime', '횡보')}
-- 1차 지지선: {stock_info.get('support', 0):,} {stock_info.get('currency', '원')}
-- 1차 저항선: {('신고가(저항 없음)' if stock_info.get('resistance', 0) == 0 else f"{stock_info.get('resistance', 0):,} {stock_info.get('currency', '원')}")}
+- 1차 지지선: {sup_str}
+- 1차 저항선: {res_str}
+- 이동평균선: MA20 {_fmt_price(stock_info.get('ma20'))} / MA60 {_fmt_price(stock_info.get('ma60'))} / MA200 {_fmt_price(stock_info.get('ma200'))}
+- 볼린저 밴드: 상단 {_fmt_price(stock_info.get('bb_upper'))} / 하단 {_fmt_price(stock_info.get('bb_lower'))} / 밴드폭(BBW) {_fmt_num(stock_info.get('bbw'), '.2f')}%
 - 포착된 캔들 패턴: {', '.join(market_context.get('patterns', [])) if market_context.get('patterns') else '특이 패턴 없음'}
 - 주요 보조지표 상태:
-  • RSI(14): {stock_info.get('rsi', 0):.1f}
-  • MACD 오실레이터: {stock_info.get('macd_diff', 0):.2f}
-  • 상대 거래량(Vol Ratio): {stock_info.get('vol_ratio', 100):.0f}%
-  • ATR(예상 변동폭): {stock_info.get('atr', 0):,.0f} {stock_info.get('currency', '원')}
+  • RSI(14): {stock_info.get('rsi', 0):.{1}f}
+  • MACD 오실레이터: {stock_info.get('macd_diff', 0):.{max(2, decimals)}f}
+  • ADX / +DI / -DI: {_fmt_num(stock_info.get('adx'))} / {_fmt_num(stock_info.get('plus_di'))} / {_fmt_num(stock_info.get('minus_di'))}
+  • 상대 거래량(Vol Ratio): {stock_info.get('vol_ratio', 100):.0f}% | OBV 수급 추세: {stock_info.get('obv_trend', '미확인')}
+  • ATR(예상 변동폭): {_fmt_price(stock_info.get('atr', 0))}
   • 상승 다이버전스 감지: {'예 (포착됨)' if market_context.get('bullish_div') else '아니오'}
+  • 함정/투매 경보: 투매={'예' if market_context.get('is_falling_knife') else '아니오'}, 불트랩={'예' if market_context.get('is_bull_trap') else '아니오'}, 베어트랩={'예' if market_context.get('is_bear_trap') else '아니오'}
   • 룰 엔진 1차 제안 포지션: {stock_info.get('rule_position', '-')}
 
 ---

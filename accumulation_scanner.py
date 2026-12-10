@@ -54,10 +54,14 @@ def filter_universe_candidates(krx_df, scan_scope=500):
     pref_regex = '|'.join([f"{p}$" for p in pref_patterns]) + '|우선주'
     df = df[~df['Name'].str.contains(pref_regex, regex=True, na=False)]
 
-    # 3. ETF, ETN, SPAC, 리츠, 인프라 펀드 제외
+    # 3. ETF, ETN, SPAC, 리츠, 인프라 펀드, 코넥스 제외
+    if 'Market' in df.columns:
+        df = df[df['Market'].fillna('').astype(str).str.upper() != 'KONEX']
     exclude_keywords = ['스팩', 'SPAC', '리츠', 'REIT', '투융자', 'ETF', 'ETN', '맥쿼리인프라']
-    fund_brands = ['KODEX', 'TIGER', 'KBSTAR', 'ACE', 'ARIRANG',
+    fund_brands = ['KODEX', 'TIGER', 'KBSTAR', 'RISE', 'ACE', 'ARIRANG',
         'SOL', 'PLUS', 'HANARO', 'TIMEFOLIO', 'HERO', 'KOSEF',
+        'KIWOOM', '1Q', 'BSET', 'WOORI', 'BNK', 'TRUSTON', 'HK',
+        'KINDEX', 'TREX', '에셋플러스', '마이다스',
         '파워', '마이티', 'FOCUS', 'UNIE', 'KoAct', 'WON'
     ]
     ex_pattern = '|'.join(map(re.escape, exclude_keywords)) + r'|^(?:' + '|'.join(map(re.escape, fund_brands)) + r')\s'
@@ -129,10 +133,15 @@ def evaluate_stock_accumulation_df(df, code="", name="", marcap=0, min_accum_can
     if ma_disp > max_ma_disp:
         return None
 
-    # 2-3. 기간 변동폭 억제: 최근 20영업일 누적 등락률 유지
-    ref_close_20 = float(df['Close'].iloc[-20])
+    # 2-3. 기간 변동폭 억제: 최근 20영업일 누적 등락률 및 기간 내 고저 변동폭(설거지 차단)
+    ref_close_20 = float(df['Close'].iloc[-21])
     cum_ret = ((cur_close - ref_close_20) / (ref_close_20 + 1e-10)) * 100
     if not (cum_ret_min <= cum_ret <= cum_ret_max):
+        return None
+    high_20 = float(df['High'].iloc[-20:].max())
+    low_20 = float(df['Low'].iloc[-20:].min())
+    max_swing_20 = 30.0 if is_strict else 35.0
+    if ((high_20 / (low_20 + 1e-10)) - 1.0) * 100.0 > max_swing_20:
         return None
 
     # -------------------------------------------------------------
@@ -160,15 +169,16 @@ def evaluate_stock_accumulation_df(df, code="", name="", marcap=0, min_accum_can
             continue
 
         c_range = c_high - c_low
-        # b) 캔들 형태: 양봉(C >= O) 또는 윗꼬리 도지 형태, 장대 음봉 제외
+        prev_close = float(df['Close'].iloc[idx - 1])
+        # b) 캔들 형태: 양봉(C >= O) 또는 윗꼬리 도지 형태, 갭하락 투매 양봉 및 장대 음봉 제외
         is_bullish = (c_close >= c_open)
         is_doji = (c_range > 0 and abs(c_close - c_open) <= c_range * 0.20 and (c_high - max(c_open, c_close)) >= c_range * 0.35)
         if not (is_bullish or is_doji):
             continue
-        # 장대 음봉(고점 대비 크게 밀려 저가 부근에서 마감한 음봉) 철저 배제
+        if prev_close > 0 and c_close < prev_close * 0.99:
+            continue
+        # 음봉 도지 중 저가 마감 형태 배제
         if c_close < c_open:
-            if abs(c_open - c_close) > c_range * 0.4:
-                continue
             if (c_close - c_low) / (c_range + 1e-10) < 0.25:
                 continue
 
@@ -203,9 +213,14 @@ def evaluate_stock_accumulation_df(df, code="", name="", marcap=0, min_accum_can
     has_smart_money = False
 
     investor_data = get_investor_net_buys(code) if check_investor and code else None
+    smart_money_amount_eok = None
+    smart_money_marcap_pct = None
     if investor_data is not None:
         frgn_sum, inst_sum, total_smart_money = investor_data
         has_smart_money = total_smart_money > 0
+        smart_money_amount_eok = round((total_smart_money * cur_close) / 1e8, 1)
+        if marcap and marcap > 0:
+            smart_money_marcap_pct = round((total_smart_money * cur_close) / marcap * 100, 2)
         if frgn_sum > 0 and inst_sum > 0:
             badge = "💎 외인·기관 쌍끌이"
         elif total_smart_money > 0:
@@ -221,7 +236,7 @@ def evaluate_stock_accumulation_df(df, code="", name="", marcap=0, min_accum_can
         'code': code,
         'name': name,
         'marcap_eok': round(marcap / 1e8) if marcap > 0 else 0,
-        'current_price': int(cur_close),
+        'current_price': int(round(cur_close)) if cur_close >= 100 else round(cur_close, 2),
         'amount_20_eok': round(recent_20_amount / 1e8, 1),
         'pct_from_low': round(pct_from_low, 1),
         'ma_disp': round(ma_disp, 1),
@@ -233,6 +248,8 @@ def evaluate_stock_accumulation_df(df, code="", name="", marcap=0, min_accum_can
         'frgn_sum': frgn_sum,
         'inst_sum': inst_sum,
         'total_smart_money': total_smart_money,
+        'smart_money_amount_eok': smart_money_amount_eok,
+        'smart_money_marcap_pct': smart_money_marcap_pct,
         'has_smart_money': has_smart_money,
         'investor_data_available': investor_data is not None,
         'badge': badge
@@ -290,12 +307,14 @@ def scan_smart_money_stocks(krx_df, scan_scope=500, min_accum_candles=2, progres
     # Phase 4. 수급 가점 상위 랭킹 정렬
     # 1순위: 외인+기관 합산 순매수 양수(True) 여부
     # 2순위: 매집봉 발생 횟수 (많은 순)
-    # 3순위: 외인+기관 합산 순매수량
-    # 4순위: 거래량 증가율 (높은 순)
+    # 3순위: 시총 대비 순매수 금액 비율(없으면 추정 순매수 금액)
+    # 4순위: 거래량 수준 (높은 순)
     results.sort(key=lambda x: (
         1 if x['has_smart_money'] else 0,
         x['accum_count'],
-        x['total_smart_money'] if x['total_smart_money'] is not None else float('-inf'),
+        x['smart_money_marcap_pct'] if x.get('smart_money_marcap_pct') is not None else (
+            x['smart_money_amount_eok'] if x.get('smart_money_amount_eok') is not None else float('-inf')
+        ),
         x['vol_growth']
     ), reverse=True)
 

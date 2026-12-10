@@ -10,7 +10,7 @@ import os, io, requests
 from llm_analyst import generate_rag_analyst_report
 from backtest_engine import match_current_setup, run_stock_backtest
 from setup_signals import current_setups, normalize_price_data, SETUP_NAMES, SIGNAL_VERSION
-from accumulation_scanner import scan_smart_money_stocks, evaluate_stock_accumulation_df
+from accumulation_scanner import scan_smart_money_stocks, evaluate_stock_accumulation_df, filter_universe_candidates
 
 
 # ==========================================
@@ -248,48 +248,64 @@ def get_stock_data(code, days=1825):
 
 def calculate_indicators(df):
     if df.empty or len(df) < 2: return df
-    df = df.copy()  
+    df = df.copy()
     close = df['Close'].squeeze()
-    
+
+    df['MA5'] = close.rolling(window=5).mean()
     df['MA20'] = close.rolling(window=20).mean()
     df['MA60'] = close.rolling(window=60).mean()
-    
+    df['MA120'] = close.rolling(window=120).mean()
+    df['MA200'] = close.rolling(window=200).mean()
+
     delta = close.diff()
-    gain = delta.where(delta > 0, 0.0)
-    loss = -delta.where(delta < 0, 0.0)
-    avg_gain = gain.ewm(alpha=1/14, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1/14, adjust=False).mean()
-    both_zero = (avg_gain == 0) & (avg_loss == 0)
+    gain = delta.where(delta > 0, 0.0).where(delta.notna())
+    loss = (-delta.where(delta < 0, 0.0)).where(delta.notna())
+    avg_gain = gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    valid_rsi = avg_gain.notna() & avg_loss.notna()
+    both_zero = valid_rsi & (avg_gain == 0) & (avg_loss == 0)
     rs = avg_gain / (avg_loss + 1e-10)
     rsi = 100 - (100 / (1 + rs))
     df['RSI'] = rsi.mask(both_zero, 50.0)
-    
+
     exp1 = close.ewm(span=12, adjust=False).mean()
     exp2 = close.ewm(span=26, adjust=False).mean()
     df['MACD'] = exp1 - exp2
     df['Signal'] = df['MACD'].ewm(span=9, adjust=False).mean()
-    
+
     tr = pd.concat([df['High'] - df['Low'], (df['High'] - close.shift()).abs(), (df['Low'] - close.shift()).abs()], axis=1).max(axis=1)
-    df['ATR'] = tr.ewm(alpha=1/14, adjust=False).mean() 
-    
+    df['ATR'] = tr.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+
     df['STD'] = close.rolling(window=20).std()
     df['BB_Upper'] = df['MA20'] + (df['STD'] * 2)
     df['BB_Lower'] = df['MA20'] - (df['STD'] * 2)
-    df['BBW'] = (df['BB_Upper'] - df['BB_Lower']) / (df['MA20'] + 1e-10) * 100 
-    
-    direction = np.sign(delta).fillna(0) 
+    df['BBW'] = (df['BB_Upper'] - df['BB_Lower']) / (df['MA20'] + 1e-10) * 100
+
+    direction = np.sign(delta).fillna(0)
     df['OBV'] = (df['Volume'] * direction).cumsum()
+    df['OBV_MA10'] = df['OBV'].rolling(window=10).mean()
+    df['OBV_MA20'] = df['OBV'].rolling(window=20).mean()
     df['Vol_MA5'] = df['Volume'].rolling(window=5).mean()
-    vol_ma5_prev = df['Volume'].shift(1).rolling(window=5).mean()
-    df['Vol_Ratio'] = (df['Volume'] / (vol_ma5_prev.fillna(df['Vol_MA5']) + 1e-10)) * 100
-    
+    df['Vol_MA20'] = df['Volume'].rolling(window=20, min_periods=5).mean()
+    vol_ma20_prev = df['Volume'].shift(1).rolling(window=20, min_periods=5).mean()
+    vol_base = vol_ma20_prev.fillna(df['Vol_MA20'])
+    df['Vol_Ratio'] = np.where(vol_base > 0, (df['Volume'] / vol_base) * 100.0, np.nan)
+    if 'Bar_Days' in df.columns and len(df) > 0:
+        last_days = df['Bar_Days'].iloc[-1]
+        if not pd.isna(last_days) and 1 <= float(last_days) < 5 and not pd.isna(df['Vol_Ratio'].iloc[-1]):
+            df.iloc[-1, df.columns.get_loc('Vol_Ratio')] = float(df['Vol_Ratio'].iloc[-1]) * (5.0 / float(last_days))
+
     high_diff, low_diff = df['High'].diff(), -df['Low'].diff()
-    plus_dm = pd.Series(np.where((high_diff > low_diff) & (high_diff > 0), high_diff, 0.0), index=df.index).ewm(alpha=1/14, adjust=False).mean()
-    minus_dm = pd.Series(np.where((low_diff > high_diff) & (low_diff > 0), low_diff, 0.0), index=df.index).ewm(alpha=1/14, adjust=False).mean()
-    plus_di, minus_di = 100 * (plus_dm / (df['ATR'] + 1e-10)), 100 * (minus_dm / (df['ATR'] + 1e-10))
-    df['ADX'] = (100 * abs(plus_di - minus_di) / (plus_di + minus_di + 1e-10)).ewm(alpha=1/14, adjust=False).mean() 
+    raw_plus_dm = pd.Series(np.where((high_diff > low_diff) & (high_diff > 0), high_diff, 0.0), index=df.index).where(high_diff.notna())
+    raw_minus_dm = pd.Series(np.where((low_diff > high_diff) & (low_diff > 0), low_diff, 0.0), index=df.index).where(low_diff.notna())
+    plus_dm = raw_plus_dm.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    minus_dm = raw_minus_dm.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    plus_di = 100 * (plus_dm / (df['ATR'] + 1e-10))
+    minus_di = 100 * (minus_dm / (df['ATR'] + 1e-10))
+    dx = 100 * abs(plus_di - minus_di) / (plus_di + minus_di + 1e-10)
+    df['ADX'] = dx.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
     df['+DI'], df['-DI'] = plus_di, minus_di
-    
+
     return df
 
 def calculate_quant_score(df, is_short_term):
@@ -297,71 +313,138 @@ def calculate_quant_score(df, is_short_term):
     latest, prev = df.iloc[-1], df.iloc[-2]
     score = 0
     if is_short_term:
-        if not pd.isna(latest['RSI']):
-            rsi_val = latest['RSI']
-            if 50 <= rsi_val <= 68: score += 25  # 건강한 상승 모멘텀 유지 구간
-            elif rsi_val < 35 and latest['Close'] > prev['Close']: score += 25  # 과매도권 양봉 반등 확인 (역발상 타점)
-            elif 35 <= rsi_val < 50 and latest['Close'] > prev['Close']: score += 15  # 눌림목 반등 시도
-            elif rsi_val < 35: score += 5  # 과매도이나 지속 음봉 하락 중 (떨어지는 칼날 위험)
-            else: score += 10  # 과열권(RSI > 68) 추세 유지
-        if not pd.isna(latest['MACD']) and not pd.isna(latest['Signal']):
-            if latest['MACD'] > latest['Signal']: score += 25
-        obv_ref_short = df['OBV'].iloc[-min(5, len(df)-1)]
-        if not pd.isna(latest['OBV']) and latest['OBV'] > obv_ref_short: score += 30
-        if not pd.isna(latest['Vol_Ratio']):
-            if latest['Vol_Ratio'] >= 150 and latest['Close'] > prev['Close']: score += 20
+        # 1. 추세 구조 (20점)
+        trend_pts = 0
+        ma20_val = latest.get('MA20', np.nan)
+        ma60_val = latest.get('MA60', np.nan)
+        ma200_val = latest.get('MA200', np.nan)
+        if not pd.isna(ma20_val) and latest['Close'] > ma20_val:
+            trend_pts += 10
+        if not pd.isna(ma60_val) and latest['Close'] > ma60_val:
+            trend_pts += 10
+        elif pd.isna(ma60_val) and not pd.isna(ma20_val) and latest['Close'] > ma20_val:
+            trend_pts += 5
+        if not pd.isna(ma200_val) and latest['Close'] < ma200_val:
+            trend_pts = min(trend_pts, 10)
+        score += trend_pts
+
+        # 2. RSI 모멘텀 (20점)
+        if not pd.isna(latest.get('RSI', np.nan)):
+            rsi_val = float(latest['RSI'])
+            is_rising = latest['Close'] > prev['Close']
+            is_bull_bar = latest['Close'] >= latest['Open']
+            if 50 <= rsi_val <= 68:
+                score += 20
+            elif rsi_val < 35 and is_rising and is_bull_bar:
+                score += 18
+            elif 35 <= rsi_val < 50 and is_rising:
+                score += 12
+            elif rsi_val > 68:
+                score += 10
+            elif 35 <= rsi_val < 50:
+                score += 4
+            else:
+                score += 2
+
+        # 3. MACD 모멘텀 (20점)
+        if not pd.isna(latest.get('MACD', np.nan)) and not pd.isna(latest.get('Signal', np.nan)):
+            if latest['MACD'] > latest['Signal']:
+                score += 20 if latest['MACD'] > 0 else 12
+
+        # 4. OBV 수급 (25점)
+        obv_ma10 = latest.get('OBV_MA10', np.nan)
+        if not pd.isna(latest.get('OBV', np.nan)):
+            if not pd.isna(obv_ma10):
+                if latest['OBV'] > obv_ma10:
+                    score += 25
+            else:
+                obv_idx = -min(6, len(df))
+                if latest['OBV'] > df['OBV'].iloc[obv_idx]:
+                    score += 25
+
+        # 5. 거래량 확인 (15점)
+        if not pd.isna(latest.get('Vol_Ratio', np.nan)):
+            if latest['Vol_Ratio'] >= 150 and latest['Close'] > prev['Close'] and latest['Close'] >= latest['Open']:
+                score += 15
+            elif latest['Vol_Ratio'] >= 100 and latest['Close'] > prev['Close']:
+                score += 7
     else:
-        if not pd.isna(latest['MA60']) and latest['Close'] > latest['MA60']: score += 30
+        # 중장기(주봉) 퀀트 스코어 (100점)
+        if not pd.isna(latest.get('MA60', np.nan)) and latest['Close'] > latest['MA60']:
+            score += 20
+        if not pd.isna(latest.get('MA20', np.nan)) and not pd.isna(latest.get('MA60', np.nan)) and latest['MA20'] >= latest['MA60']:
+            score += 10
         highest_60 = df['Close'].tail(60).max()
-        if latest['Close'] >= highest_60 * 0.95: score += 20
-        if not pd.isna(latest['MACD']) and not pd.isna(latest['Signal']):
-            if latest['MACD'] > latest['Signal']: score += 20
-        obv_ref_long = df['OBV'].iloc[-min(13, len(df)-1)]
-        if not pd.isna(latest['OBV']) and latest['OBV'] > obv_ref_long: score += 20
-        if not pd.isna(latest['RSI']):
-            if 40 <= latest['RSI'] <= 70: score += 10
-    return min(score, 100)
+        if latest['Close'] >= highest_60 * 0.90:
+            score += 20
+        elif latest['Close'] >= highest_60 * 0.80:
+            score += 10
+        if not pd.isna(latest.get('MACD', np.nan)) and not pd.isna(latest.get('Signal', np.nan)):
+            if latest['MACD'] > latest['Signal']:
+                score += 20 if latest['MACD'] > 0 else 12
+        obv_ma20 = latest.get('OBV_MA20', np.nan)
+        if not pd.isna(latest.get('OBV', np.nan)):
+            if not pd.isna(obv_ma20):
+                if latest['OBV'] > obv_ma20:
+                    score += 20
+            else:
+                obv_idx = -min(14, len(df))
+                if latest['OBV'] > df['OBV'].iloc[obv_idx]:
+                    score += 20
+        if not pd.isna(latest.get('RSI', np.nan)):
+            if 40 <= latest['RSI'] <= 70:
+                score += 10
+    return min(int(score), 100)
 
 def detect_patterns_and_levels(df):
-    if len(df) < 3: return [], 0, 0  
+    if len(df) < 3: return [], 0, 0
     latest = df.iloc[-1]
     prev = df.iloc[-2]
     patterns = []
-    
+
+    atr_val = float(latest['ATR']) if 'ATR' in latest and not pd.isna(latest['ATR']) else 0.0
+    vol_val = float(latest['Volume']) if 'Volume' in latest and not pd.isna(latest['Volume']) else 0.0
     body = abs(latest['Open'] - latest['Close'])
     candle_range = latest['High'] - latest['Low']
     lower_shadow = min(latest['Open'], latest['Close']) - latest['Low']
     upper_shadow = latest['High'] - max(latest['Open'], latest['Close'])
-    
-    # 1. 망치형 / 교수형 정밀 판정 (위치에 따른 분기)
-    if candle_range > 0:
-        if body <= candle_range * 0.35 and lower_shadow >= candle_range * 0.5 and upper_shadow <= candle_range * 0.15:
-            is_pullback = (not pd.isna(latest['MA20']) and latest['Close'] <= latest['MA20']) or (len(df) >= 6 and latest['Close'] < df['Close'].iloc[-6])
-            if is_pullback:
-                patterns.append("🔨 망치형 (바닥권 반등 신호)")
-            else:
-                patterns.append("⚠️ 교수형 (고점 경고 신호)")
 
-    # 2. 장악형 패턴 정밀 판정 (상승 장악형 / 하락 장악형)
-    prev_body = abs(prev['Open'] - prev['Close'])
-    if prev['Close'] < prev['Open'] and latest['Close'] > latest['Open']:  # 전일 음봉, 당일 양봉
-        # 당일 시가가 전일 종가(음봉 하단) 이하이고, 당일 종가가 전일 시가(음봉 상단) 이상
-        if latest['Open'] <= prev['Close'] and latest['Close'] >= prev['Open'] and body >= prev_body:
-            patterns.append("🚀 상승 장악형 (추세 반전)")
-    elif prev['Close'] > prev['Open'] and latest['Close'] < latest['Open']:  # 전일 양봉, 당일 음봉
-        # 당일 시가가 전일 종가(양봉 상단) 이상이고, 당일 종가가 전일 시가(양봉 하단) 이하
-        if latest['Open'] >= prev['Close'] and latest['Close'] <= prev['Open'] and body >= prev_body:
-            patterns.append("🚨 하락 장악형 (하락 반전 경고)")
-    
-    # 3. 지지선 / 저항선 및 신고가 산출 (최대 250거래일 기준)
+    if vol_val > 0:
+        has_sig_span = (atr_val <= 0) or (candle_range >= atr_val * 0.5)
+        has_sig_body = (atr_val <= 0) or (body >= atr_val * 0.4)
+
+        # 1. 망치형 / 교수형 / 유성형 정밀 판정
+        if candle_range > 0 and has_sig_span:
+            is_pullback = (not pd.isna(latest.get('MA20', np.nan)) and latest['Close'] <= latest['MA20']) or (len(df) >= 6 and latest['Close'] < df['Close'].iloc[-6])
+            if body <= candle_range * 0.35 and lower_shadow >= candle_range * 0.5 and upper_shadow <= candle_range * 0.15:
+                if is_pullback:
+                    patterns.append("🔨 망치형 (바닥권 반등 신호)")
+                else:
+                    patterns.append("⚠️ 교수형 (고점 경고 신호)")
+            elif body <= candle_range * 0.35 and upper_shadow >= candle_range * 0.5 and lower_shadow <= candle_range * 0.15 and not is_pullback:
+                patterns.append("🌠 유성형 (고점 저항 경고)")
+
+        # 2. 장악형 패턴 정밀 판정 (선행 추세 및 최소 몸통 검증)
+        prev_body = abs(prev['Open'] - prev['Close'])
+        is_pullback_prev = (not pd.isna(prev.get('MA20', np.nan)) and prev['Close'] <= prev['MA20']) or (len(df) >= 7 and prev['Close'] < df['Close'].iloc[-7])
+        is_extended_prev = (not pd.isna(prev.get('MA20', np.nan)) and prev['Close'] >= prev['MA20']) or (len(df) >= 7 and prev['Close'] > df['Close'].iloc[-7])
+        if prev['Close'] < prev['Open'] and latest['Close'] > latest['Open'] and is_pullback_prev and has_sig_body:
+            if latest['Open'] <= prev['Close'] and latest['Close'] >= prev['Open'] and body >= prev_body:
+                patterns.append("🚀 상승 장악형 (추세 반전)")
+        elif prev['Close'] > prev['Open'] and latest['Close'] < latest['Open'] and is_extended_prev and has_sig_body:
+            if latest['Open'] >= prev['Close'] and latest['Close'] <= prev['Open'] and body >= prev_body:
+                patterns.append("🚨 하락 장악형 (하락 반전 경고)")
+
+    # 3. 지지선 / 저항선 및 신고가 산출 (최대 250봉, k=2 스윙 피벗 + 역할 전환 + 최소 이격)
     lookback = min(250, len(df))
     past_df = df.iloc[-lookback:-1] if lookback > 1 else df.iloc[:-1]
     if past_df.empty:
-        return patterns, latest['Close'] * 0.95, latest['Close'] * 1.05
-    
-    cur_price = latest['Close']
+        return patterns, float(latest['Close']) * 0.95, float(latest['Close']) * 1.05
+
+    cur_price = float(latest['Close'])
     tolerance = cur_price * 0.025
-    
+    min_gap = max(cur_price * 0.01, atr_val * 0.5)
+
     def cluster_levels(prices_list):
         if not prices_list: return []
         sorted_prices = sorted(prices_list)
@@ -369,48 +452,63 @@ def detect_patterns_and_levels(df):
         for p in sorted_prices:
             matched = False
             for c in clusters:
-                if abs(p - c['center']) <= tolerance:
+                if abs(p - c['anchor']) <= tolerance:
                     c['prices'].append(p)
-                    c['center'] = sum(c['prices']) / len(c['prices'])
                     matched = True
                     break
             if not matched:
-                clusters.append({'center': p, 'prices': [p]})
+                clusters.append({'anchor': p, 'prices': [p]})
+        for c in clusters:
+            c['center'] = float(np.median(c['prices']))
         return clusters
 
-    # 저점 후보 (지지): Low 및 Close의 로컬 미니멈
     low_series = past_df['Low']
-    low_mask = (low_series <= low_series.shift(1)) & (low_series <= low_series.shift(-1))
-    support_candidates = past_df.loc[low_mask, 'Low'].tolist()
-    close_low_mask = (past_df['Close'] <= past_df['Close'].shift(1)) & (past_df['Close'] <= past_df['Close'].shift(-1))
-    support_candidates.extend(past_df.loc[close_low_mask, 'Close'].tolist())
-
-    # 고점 후보 (저항): High 및 Close의 로컬 맥시멈
     high_series = past_df['High']
-    high_mask = (high_series >= high_series.shift(1)) & (high_series >= high_series.shift(-1))
-    resistance_candidates = past_df.loc[high_mask, 'High'].tolist()
-    close_high_mask = (past_df['Close'] >= past_df['Close'].shift(1)) & (past_df['Close'] >= past_df['Close'].shift(-1))
-    resistance_candidates.extend(past_df.loc[close_high_mask, 'Close'].tolist())
+    if len(past_df) >= 5:
+        low_mask = (
+            (low_series < low_series.shift(1)) & (low_series <= low_series.shift(2))
+            & (low_series <= low_series.shift(-1)) & (low_series <= low_series.shift(-2))
+        )
+        high_mask = (
+            (high_series > high_series.shift(1)) & (high_series >= high_series.shift(2))
+            & (high_series >= high_series.shift(-1)) & (high_series >= high_series.shift(-2))
+        )
+    else:
+        low_mask = (low_series < low_series.shift(1)) & (low_series <= low_series.shift(-1))
+        high_mask = (high_series > high_series.shift(1)) & (high_series >= high_series.shift(-1))
 
-    # 지지선 산출: 현재가 이하 클러스터 중 현재가에 가장 가까우면서도 지지 신뢰도가 높은 레벨
-    sup_clusters = cluster_levels(support_candidates)
-    valid_sups = [c for c in sup_clusters if c['center'] <= cur_price]
+    all_pivots = past_df.loc[low_mask, 'Low'].tolist() + past_df.loc[high_mask, 'High'].tolist()
+    pivot_clusters = cluster_levels(all_pivots)
+
+    # 지지선: Polarity Flip 포함, 최소 이격 거리 밖의 클러스터 우선 선택
+    valid_sups = [c for c in pivot_clusters if c['center'] <= cur_price - min_gap]
+    if not valid_sups:
+        valid_sups = [c for c in pivot_clusters if c['center'] < cur_price]
     if valid_sups:
         valid_sups.sort(key=lambda c: abs(cur_price - c['center']) / (len(c['prices']) ** 0.5))
-        support = valid_sups[0]['center']
+        support = float(valid_sups[0]['center'])
     else:
-        below_lows = past_df[past_df['Low'] <= cur_price]['Low']
-        support = below_lows.max() if not below_lows.empty else 0
+        below_gap = past_df[past_df['Low'] <= cur_price - min_gap]['Low']
+        if not below_gap.empty:
+            support = float(below_gap.max())
+        else:
+            below_lows = past_df[past_df['Low'] < cur_price]['Low']
+            support = float(below_lows.max()) if not below_lows.empty else 0
 
-    # 저항선 산출: 현재가 초과 클러스터 중 현재가에 가장 가까운 저항 레벨
-    res_clusters = cluster_levels(resistance_candidates)
-    valid_res = [c for c in res_clusters if c['center'] > cur_price]
+    # 저항선: Polarity Flip 포함, 최소 이격 거리 밖의 클러스터 우선 선택
+    valid_res = [c for c in pivot_clusters if c['center'] >= cur_price + min_gap]
+    if not valid_res:
+        valid_res = [c for c in pivot_clusters if c['center'] > cur_price]
     if valid_res:
         valid_res.sort(key=lambda c: abs(c['center'] - cur_price) / (len(c['prices']) ** 0.5))
-        resistance = valid_res[0]['center']
+        resistance = float(valid_res[0]['center'])
     else:
-        above_highs = past_df[past_df['High'] > cur_price]['High']
-        resistance = 0 if above_highs.empty else above_highs.min()
+        above_gap = past_df[past_df['High'] >= cur_price + min_gap]['High']
+        if not above_gap.empty:
+            resistance = float(above_gap.min())
+        else:
+            above_highs = past_df[past_df['High'] > cur_price]['High']
+            resistance = 0 if above_highs.empty else float(above_highs.min())
 
     return patterns, support, resistance
 
@@ -429,50 +527,56 @@ def scan_200_pullback(top_n=200):
     if krx_df.empty:
         st.error('시가총액 자료가 없어 시총 상위 스캔을 실행할 수 없습니다.')
         return pd.DataFrame()
-    target_stocks = krx_df.sort_values('Marcap', ascending=False).head(top_n)
-    
+    candidates = filter_universe_candidates(krx_df, scan_scope=top_n)
+    if not candidates:
+        return pd.DataFrame()
+
     start_date_str = (datetime.now() - timedelta(days=400)).strftime('%Y-%m-%d')
-    progress_bar = st.progress(0, text=f"📡 우량주 {top_n}개 종목 고속 병렬 스캔 중...")
-    
+    total = len(candidates)
+    progress_bar = st.progress(0, text=f"📡 우량주 {total}개 종목 고속 병렬 스캔 중...")
+
     def check_stock(row_data):
         name, code = row_data['Name'], row_data['Code']
-        try:
-            df = fdr.DataReader(code, start=start_date_str)
-            if len(df) < 210: return None
-            if "MA200_PULLBACK" not in current_setups(df):
-                return None
-            df['MA200'] = df['Close'].rolling(200).mean()
-            latest, prev = df.iloc[-1], df.iloc[-2]
-
-            disparity = (latest['Close'] / latest['MA200'] - 1) * 100
-            diff_pct = ((latest['Close'] - prev['Close']) / prev['Close']) * 100
-            return {
-                '종목명': name,
-                '종목코드': code,
-                '현재가': int(latest['Close']),
-                '200일선': int(latest['MA200']),
-                '200일선 이격도': f"{disparity:+.1f}%",
-                '당일 등락률': f"{diff_pct:+.2f}%"
-            }
-        except Exception:
+        df = fdr.DataReader(code, start=start_date_str)
+        if df.empty or len(df) < 210:
             return None
+        if "MA200_PULLBACK" not in current_setups(df):
+            return None
+        df['MA200'] = df['Close'].rolling(200).mean()
+        latest, prev = df.iloc[-1], df.iloc[-2]
 
-    stock_rows = target_stocks[['Name', 'Code']].to_dict('records')
+        disparity = (latest['Close'] / latest['MA200'] - 1) * 100
+        diff_pct = ((latest['Close'] - prev['Close']) / prev['Close']) * 100
+        return {
+            '종목명': name,
+            '종목코드': code,
+            '현재가': int(latest['Close']),
+            '200일선': int(latest['MA200']),
+            '200일선 이격도': f"{disparity:+.1f}%",
+            '당일 등락률': f"{diff_pct:+.2f}%"
+        }
+
     found_stocks = []
-    total = len(stock_rows)
-    
+    errors = []
+
     with ThreadPoolExecutor(max_workers=10) as executor:
-        futures = {executor.submit(check_stock, s): s for s in stock_rows}
+        futures = {executor.submit(check_stock, s): s for s in candidates}
         completed = 0
         for future in as_completed(futures):
-            res = future.result()
-            if res:
-                found_stocks.append(res)
+            stock = futures[future]
+            try:
+                res = future.result()
+                if res:
+                    found_stocks.append(res)
+            except Exception as exc:
+                errors.append({'종목코드': stock['Code'], '종목명': stock['Name'], '오류': type(exc).__name__})
             completed += 1
             progress_bar.progress(completed / total, text=f"📡 고속 병렬 스캔 중... ({completed}/{total})")
-            
+
     progress_bar.empty()
-    return pd.DataFrame(found_stocks)
+    out = pd.DataFrame(found_stocks)
+    out.attrs['scan_summary'] = {'total': total, 'succeeded': total - len(errors), 'failed': len(errors), 'errors': errors}
+    return out
 
 # ==========================================
 # 4. 사이드바 및 메인 실행 UI (멀티트랙 메뉴 적용)
@@ -535,18 +639,25 @@ if app_menu == "📊 단일 종목 심층 분석":
             is_short_term = "단기" in analyze_mode
             time_unit = "일" if is_short_term else "주"
             chart_df_daily = calculate_indicators(raw_df.copy())
-            weekly_raw = raw_df.resample('W').agg({'Open':'first','High':'max','Low':'min','Close':'last','Volume':'sum'}).dropna()
+            weekly_raw = raw_df.resample('W-FRI').agg({'Open':'first','High':'max','Low':'min','Close':'last','Volume':'sum'}).dropna()
+            weekly_days = raw_df['Close'].resample('W-FRI').count().reindex(weekly_raw.index)
+            weekly_raw['Bar_Days'] = weekly_days
             chart_df_weekly = calculate_indicators(weekly_raw)
+            if not is_short_term and not weekly_days.empty and raw_df.index[-1].weekday() < 4 and int(weekly_days.iloc[-1]) < 5:
+                st.caption(f"진행 중인 이번 주봉({int(weekly_days.iloc[-1])}거래일 경과)은 거래량을 5거래일 기준으로 보정해 반영했습니다.")
             weekly_bullish = None
             if not chart_df_weekly.empty and len(chart_df_weekly) >= 2:
                 w_latest = chart_df_weekly.iloc[-1]
                 has_w_ma60 = 'MA60' in chart_df_weekly.columns and not pd.isna(w_latest['MA60'])
+                has_w_ma20 = 'MA20' in chart_df_weekly.columns and not pd.isna(w_latest['MA20'])
                 has_w_macd = ('MACD' in chart_df_weekly.columns and 'Signal' in chart_df_weekly.columns and 
                               not pd.isna(w_latest['MACD']) and not pd.isna(w_latest['Signal']))
-                if has_w_ma60 and has_w_macd:
-                    weekly_bullish = (w_latest['Close'] > w_latest['MA60']) and (w_latest['MACD'] > w_latest['Signal'])
+                if has_w_ma60:
+                    w_macd_up = (w_latest['MACD'] > w_latest['Signal']) if has_w_macd else False
+                    w_ma_up = (w_latest['MA20'] >= w_latest['MA60']) if has_w_ma20 else False
+                    weekly_bullish = bool((w_latest['Close'] > w_latest['MA60']) and (w_ma_up or w_macd_up))
                 elif has_w_macd:
-                    weekly_bullish = w_latest['MACD'] > w_latest['Signal']
+                    weekly_bullish = bool(w_latest['MACD'] > w_latest['Signal'])
             chart_df = chart_df_daily if is_short_term else chart_df_weekly
             default_days = 180 if is_short_term else 730 
             cur_price = raw_df['Close'].iloc[-1]
@@ -645,19 +756,22 @@ if app_menu == "📊 단일 종목 심층 분석":
                     signal_chips.append("🔥 상승 다이버전스 포착")
                 if is_falling_knife:
                     signal_chips.append("🚨 투매(Falling Knife) 주의")
-                
-                # 💎 세력 매집 징후 체크 (Phase 1~4)
-                try:
-                    accum_info = evaluate_stock_accumulation_df(
-                        chart_df_daily if is_short_term else raw_df,
-                        code=ticker_symbol,
-                        name=display_name.split(' (')[0],
-                        min_accum_candles=1
-                    )
-                    if accum_info:
-                        signal_chips.append(f"💎 세력 매집 감지 ({accum_info['badge']})")
-                except Exception:
-                    pass
+                if comments.get('is_bull_trap_raw'):
+                    signal_chips.append("🚨 가짜 돌파(Bull Trap) 주의")
+
+                # 💎 세력 매집 징후 체크 (Phase 1~4, 국내 원화 종목 전용)
+                if currency == "원":
+                    try:
+                        accum_info = evaluate_stock_accumulation_df(
+                            chart_df_daily if is_short_term else raw_df,
+                            code=ticker_symbol,
+                            name=display_name.split(' (')[0],
+                            min_accum_candles=1
+                        )
+                        if accum_info:
+                            signal_chips.append(f"💎 세력 매집 감지 ({accum_info['badge']})")
+                    except Exception:
+                        pass
 
                 if signal_chips:
                     chips_html = "".join([f"<span style='background-color: rgba(128,128,128,0.15); padding: 4px 10px; border-radius: 6px; font-size: 0.88rem; margin-right: 6px; font-weight: 500;'>{c}</span>" for c in signal_chips])
@@ -672,9 +786,15 @@ if app_menu == "📊 단일 종목 심층 분석":
                 p_df = chart_df[chart_df.index >= f_start].copy()
 
                 fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.55, 0.20, 0.25], vertical_spacing=0.03)
-                fig.add_trace(go.Candlestick(x=p_df.index, open=p_df['Open'], high=p_df['High'], low=p_df['Low'], close=p_df['Close'], name='주가'), row=1, col=1)
-                for ma, clr in [('MA20', 'orange'), ('MA60', 'green')]: 
-                    fig.add_trace(go.Scatter(x=p_df.index, y=p_df[ma], name=ma, line=dict(color=clr, width=1)), row=1, col=1)
+                fig.add_trace(go.Candlestick(
+                    x=p_df.index, open=p_df['Open'], high=p_df['High'], low=p_df['Low'], close=p_df['Close'],
+                    name='주가',
+                    increasing_line_color='#ff3333', increasing_fillcolor='#ff3333',
+                    decreasing_line_color='#3366ff', decreasing_fillcolor='#3366ff'
+                ), row=1, col=1)
+                for ma, clr, dash in [('MA20', 'orange', 'solid'), ('MA60', 'green', 'solid'), ('MA200', '#9C27B0', 'dot')]:
+                    if ma in p_df.columns:
+                        fig.add_trace(go.Scatter(x=p_df.index, y=p_df[ma], name=ma, line=dict(color=clr, width=1, dash=dash)), row=1, col=1)
                 fig.add_trace(go.Scatter(x=p_df.index, y=p_df['RSI'], name='RSI', line=dict(color='#00BFFF', width=1.5)), row=2, col=1)
                 colors = ['#ff3333' if c >= o else '#3366ff' for c, o in zip(p_df['Close'], p_df['Open'])]
                 fig.add_trace(go.Bar(x=p_df.index, y=p_df['Volume'], name='거래량', marker_color=colors), row=3, col=1)
@@ -748,7 +868,7 @@ if app_menu == "📊 단일 종목 심층 분석":
                         "MACD 흐름": """단기·장기 이동평균선의 수렴과 확산을 이용한 **'추세의 방향 및 모멘텀 전환 신호'**입니다.
 
 • **골든/데드크로스 및 0선 기준선 돌파**로 추세 방향 파악""",
-                        "ATR 변동성": """주식의 최근 하루 평균 움직임인 **'실질 가격 변동폭(원/달러)'**을 나타냅니다.
+                        "ATR 변동성": f"""주식의 최근 {'하루' if is_short_term else '한 주'} 평균 움직임인 **'실질 가격 변동폭(원/달러)'**을 나타냅니다.
 
 • **노이즈(일시적 출렁임)에 털리지 않는 객관적 손절/익절 폭 설정**에 활용"""
                     }
@@ -773,25 +893,48 @@ if app_menu == "📊 단일 종목 심층 분석":
                     }
                     matched_key, matched_stats = match_current_setup(market_ctx_dict, patterns=pts)
 
-                    sim_setup_type = matched_key or "AUTO"
-                    sim_setup_name = SETUP_NAMES.get(matched_key, "종합 반등 셋업")
+                    sim_default_type = matched_key or "AUTO"
+                    setup_options = ["AUTO"] + list(SETUP_NAMES.keys())
+                    default_idx = setup_options.index(sim_default_type) if sim_default_type in setup_options else 0
                     if matched_key:
-                        st.markdown(f"#### 🎯 감지된 셋업: **[{sim_setup_name}]**")
+                        st.markdown(f"#### 🎯 감지된 셋업: **[{SETUP_NAMES.get(matched_key, matched_key)}]**")
                     else:
                         st.info("현재 공통 판정 조건을 충족한 셋업이 없습니다. 아래에서는 과거 종합 반등 셋업을 탐색할 수 있습니다.")
                     st.caption("기존 시장 평균 승률은 산출 근거가 확인되지 않아 표시하지 않습니다. 아래 종목별 계산 결과를 확인하세요.")
 
+                    c_sim1, c_sim2 = st.columns([0.65, 0.35])
+                    with c_sim1:
+                        sim_setup_type = st.selectbox(
+                            "검증할 셋업 선택",
+                            options=setup_options,
+                            index=default_idx,
+                            format_func=lambda k: "종합 반등 셋업 (전체 신호)" if k == "AUTO" else SETUP_NAMES.get(k, k),
+                            key=f"sel_sim_setup_{ticker_symbol}_{is_short_term}"
+                        )
+                    with c_sim2:
+                        use_real_cost = st.checkbox(
+                            "익일 시가·비용(0.3%) 반영",
+                            value=False,
+                            key=f"chk_sim_cost_{ticker_symbol}_{is_short_term}"
+                        )
+                    sim_setup_name = "종합 반등 셋업" if sim_setup_type == "AUTO" else SETUP_NAMES.get(sim_setup_type, sim_setup_type)
+
                     # 인터랙티브 종목별 실전 시뮬레이션
                     with st.expander(f"🎯 이 종목에서의 [{sim_setup_name}] 과거 신호 성과 계산", expanded=True):
-                        st.caption(f"'{display_name}'의 과거 전체 차트(최대 5년)에서 발생한 동일 조건의 신호 성과를 계산합니다. 신호 확정 종가에 진입한 가정이며 비용·슬리피지 미반영, 중복 보유 기간을 포함한 신호별 통계입니다.")
+                        entry_mode = "next_open" if use_real_cost else "close"
+                        cost_pct = 0.3 if use_real_cost else 0.0
+                        if use_real_cost:
+                            st.caption(f"'{display_name}'의 과거 전체 차트(최대 5년)에서 신호 익일 시가에 진입하고 왕복 거래비용 0.3%를 차감한 성과입니다.")
+                        else:
+                            st.caption(f"'{display_name}'의 과거 전체 차트(최대 5년)에서 발생한 동일 조건의 신호 성과를 계산합니다. 신호 확정 종가에 진입한 가정이며 비용·슬리피지 미반영, 중복 보유 기간을 포함한 신호별 통계입니다.")
                         last_date_str = str(chart_df.index[-1].date()) if hasattr(chart_df.index[-1], 'date') else str(chart_df.index[-1])[:10]
                         sim_btn = st.button("🚀 과거 신호 성과 계산 실행", key="btn_run_sim", use_container_width=True)
                         data_fingerprint = str(int(pd.util.hash_pandas_object(chart_df, index=True).sum()))
-                        sim_cache_key = f"sim_v{SIGNAL_VERSION}_{data_fingerprint}_{ticker_symbol}_{sim_setup_type}_{is_short_term}_{last_date_str}"
+                        sim_cache_key = f"sim_v{SIGNAL_VERSION}_{data_fingerprint}_{ticker_symbol}_{sim_setup_type}_{is_short_term}_{entry_mode}_{cost_pct}_{last_date_str}"
 
                         if sim_btn:
                             with st.spinner("⏳ 과거 전체 차트 스캔 및 타점 역추적 시뮬레이션 중..."):
-                                sim_result = run_stock_backtest(chart_df, setup_type=sim_setup_type, hold_days=20)
+                                sim_result = run_stock_backtest(chart_df, setup_type=sim_setup_type, hold_days=20, is_short_term=is_short_term, entry_mode=entry_mode, cost_pct=cost_pct)
                                 st.session_state[sim_cache_key] = sim_result
 
                         if sim_cache_key in st.session_state:
@@ -801,11 +944,16 @@ if app_menu == "📊 단일 종목 심층 분석":
                             elif sim_res.get('total_trades', 0) == 0:
                                 st.info(sim_res.get('message', '타점이 포착되지 않았습니다.'))
                             else:
-                                sc1, sc2, sc3, sc4 = st.columns(4)
-                                sc1.metric("과거 총 타점", f"{sim_res['total_trades']} 회")
+                                if sim_res.get('is_small_sample'):
+                                    st.warning(f"⚠️ 표본 수가 {sim_res['total_trades']}회(10회 미만)로 적어 통계적 유의성이 낮습니다. 참고 지표로만 활용하세요.")
+                                sc1, sc2, sc3, sc4, sc5 = st.columns(5)
+                                indep = sim_res.get('independent_trades', sim_res['total_trades'])
+                                sc1.metric("과거 총 타점", f"{sim_res['total_trades']} 회", f"독립 신호 {indep}회")
                                 sc2.metric("과거 신호 승률", f"{sim_res['win_rate']}%", f"{sim_res['win_trades']}승 {sim_res['loss_trades']}패")
                                 sc3.metric("평균 수익률", f"{sim_res['avg_return']:+.2f}%")
-                                sc4.metric("손익비", f"{sim_res['profit_factor']} : 1")
+                                pf_disp = "손실 없음" if sim_res.get('loss_trades', 0) == 0 else f"{sim_res['profit_factor']} : 1"
+                                sc4.metric("손익비", pf_disp)
+                                sc5.metric("평균 최대낙폭(MAE)", f"-{sim_res.get('avg_mae', 0.0)}%")
 
                                 if 'recent_trades' in sim_res and sim_res['recent_trades']:
                                     hold_label = "20거래일" if is_short_term else "20주"
@@ -819,6 +967,7 @@ if app_menu == "📊 단일 종목 심층 분석":
                                             '청산가': f"{t['exit_price']:,.{decimals}f} {currency}",
                                             '수익률': f"{t['return_pct']:+.2f}%",
                                             '최대반등(MFE)': f"+{t['mfe_pct']}%",
+                                            '최대낙폭(MAE)': f"-{t['mae_pct']}%",
                                             '결과': "✅ 승리" if t['is_win'] else "❌ 패배"
                                         })
                                     st.dataframe(pd.DataFrame(trade_rows), use_container_width=True, hide_index=True)
@@ -838,18 +987,38 @@ if app_menu == "📊 단일 종목 심층 분석":
 
                     if gen_btn:
                         with st.spinner("📚 전문 지식 베이스 검색 및 월가 수석 애널리스트 리포트 작성 중..."):
+                            last_row = chart_df.iloc[-1]
+                            obv_ma_col = 'OBV_MA10' if is_short_term else 'OBV_MA20'
+                            obv_rising_val = None
+                            if obv_ma_col in last_row and not pd.isna(last_row[obv_ma_col]) and not pd.isna(last_row.get('OBV', np.nan)):
+                                obv_rising_val = bool(last_row['OBV'] > last_row[obv_ma_col])
                             stock_info_dict = {
                                 'name': display_name.split(' (')[0],
                                 'code': ticker_symbol,
                                 'current_price': cur_price,
                                 'currency': currency,
+                                'decimals': decimals,
                                 'quant_score': q_score,
                                 'support': sup,
                                 'resistance': res,
-                                'rsi': float(chart_df['RSI'].iloc[-1]) if 'RSI' in chart_df.columns and not pd.isna(chart_df['RSI'].iloc[-1]) else 50.0,
-                                'macd_diff': float(chart_df['MACD'].iloc[-1] - chart_df['Signal'].iloc[-1]) if 'MACD' in chart_df.columns and not pd.isna(chart_df['MACD'].iloc[-1]) else 0.0,
-                                'vol_ratio': float(chart_df['Vol_Ratio'].iloc[-1]) if 'Vol_Ratio' in chart_df.columns and not pd.isna(chart_df['Vol_Ratio'].iloc[-1]) else 100.0,
-                                'atr': float(chart_df['ATR'].iloc[-1]) if 'ATR' in chart_df.columns and not pd.isna(chart_df['ATR'].iloc[-1]) else 0.0,
+                                'open': float(last_row['Open']) if 'Open' in last_row else cur_price,
+                                'high': float(last_row['High']) if 'High' in last_row else cur_price,
+                                'low': float(last_row['Low']) if 'Low' in last_row else cur_price,
+                                'ma20': float(last_row['MA20']) if 'MA20' in last_row and not pd.isna(last_row['MA20']) else None,
+                                'ma60': float(last_row['MA60']) if 'MA60' in last_row and not pd.isna(last_row['MA60']) else None,
+                                'ma200': float(last_row['MA200']) if 'MA200' in last_row and not pd.isna(last_row['MA200']) else None,
+                                'adx': float(last_row['ADX']) if 'ADX' in last_row and not pd.isna(last_row['ADX']) else None,
+                                'plus_di': float(last_row['+DI']) if '+DI' in last_row and not pd.isna(last_row['+DI']) else None,
+                                'minus_di': float(last_row['-DI']) if '-DI' in last_row and not pd.isna(last_row['-DI']) else None,
+                                'bb_upper': float(last_row['BB_Upper']) if 'BB_Upper' in last_row and not pd.isna(last_row['BB_Upper']) else None,
+                                'bb_lower': float(last_row['BB_Lower']) if 'BB_Lower' in last_row and not pd.isna(last_row['BB_Lower']) else None,
+                                'bbw': float(last_row['BBW']) if 'BBW' in last_row and not pd.isna(last_row['BBW']) else None,
+                                'obv_trend': '상승(유입)' if obv_rising_val is True else ('하락(이탈)' if obv_rising_val is False else '미확인'),
+                                'weekly_bullish': weekly_bullish,
+                                'rsi': float(last_row['RSI']) if 'RSI' in chart_df.columns and not pd.isna(last_row['RSI']) else 50.0,
+                                'macd_diff': float(last_row['MACD'] - last_row['Signal']) if 'MACD' in chart_df.columns and not pd.isna(last_row['MACD']) else 0.0,
+                                'vol_ratio': float(last_row['Vol_Ratio']) if 'Vol_Ratio' in chart_df.columns and not pd.isna(last_row['Vol_Ratio']) else 100.0,
+                                'atr': float(last_row['ATR']) if 'ATR' in chart_df.columns and not pd.isna(last_row['ATR']) else 0.0,
                                 'rule_position': pos
                             }
                             market_ctx_dict = {
@@ -857,6 +1026,9 @@ if app_menu == "📊 단일 종목 심층 분석":
                                 'patterns': pts,
                                 'bullish_div': bullish_div,
                                 'is_falling_knife': is_falling_knife,
+                                'is_bull_trap': comments.get('is_bull_trap_raw', False),
+                                'is_bear_trap': comments.get('is_bear_trap_raw', False),
+                                'weekly_bullish': weekly_bullish,
                                 'is_short_term': is_short_term,
                                 'matched_setups': comments.get('matched_setups', [])
                             }
@@ -971,14 +1143,15 @@ elif app_menu == "💎 세력 매집 급등전야 포착":
                 st.metric("🔥 수급 일치 종목", f"{smart_count} 개")
             with m3:
                 avg_vol_g = df_results['vol_growth'].mean()
-                st.metric("평균 거래량 증가율", f"+{avg_vol_g:.1f}%")
+                st.metric("평균 거래량 수준(60일 대비)", f"{avg_vol_g:.0f}%")
             with m4:
                 avg_low_p = df_results['pct_from_low'].mean()
                 st.metric("평균 1년 저가대비", f"+{avg_low_p:.1f}%")
 
             # 테이블 표시용 복사본
             display_df = df_results.copy()
-            display_df = display_df.rename(columns={
+            has_amt_col = 'smart_money_amount_eok' in display_df.columns
+            rename_map = {
                 'badge': '수급 판정',
                 'name': '종목명',
                 'code': '종목코드',
@@ -986,27 +1159,35 @@ elif app_menu == "💎 세력 매집 급등전야 포착":
                 'pct_from_low': '1년저가대비',
                 'ma_disp': '이평이격',
                 'cum_ret': '20일등락률',
-                'vol_growth': '거래량증가율',
+                'vol_growth': '거래량비율(60일대비)',
                 'accum_dates_str': '매집봉 일자(폭증률)',
                 'frgn_sum': '외인순매수(20일)',
                 'inst_sum': '기관순매수(20일)',
                 'total_smart_money': '합산순매수'
-            })
+            }
+            if has_amt_col:
+                rename_map['smart_money_amount_eok'] = '추정순매수금'
+            display_df = display_df.rename(columns=rename_map)
 
             display_df['현재가'] = display_df['현재가'].apply(lambda x: f"{x:,} 원")
             display_df['1년저가대비'] = display_df['1년저가대비'].apply(lambda x: f"+{x:.1f}%")
             display_df['이평이격'] = display_df['이평이격'].apply(lambda x: f"{x:.1f}%")
             display_df['20일등락률'] = display_df['20일등락률'].apply(lambda x: f"{x:+.1f}%")
-            display_df['거래량증가율'] = display_df['거래량증가율'].apply(lambda x: f"{x:.0f}%")
+            display_df['거래량비율(60일대비)'] = display_df['거래량비율(60일대비)'].apply(lambda x: f"{x:.0f}%")
             display_df['외인순매수(20일)'] = display_df['외인순매수(20일)'].apply(lambda x: "미확인" if pd.isna(x) else f"{x:+,.0f} 주")
             display_df['기관순매수(20일)'] = display_df['기관순매수(20일)'].apply(lambda x: "미확인" if pd.isna(x) else f"{x:+,.0f} 주")
             display_df['합산순매수'] = display_df['합산순매수'].apply(lambda x: "미확인" if pd.isna(x) else f"{x:+,.0f} 주")
+            if has_amt_col:
+                display_df['추정순매수금'] = display_df['추정순매수금'].apply(lambda x: "미확인" if pd.isna(x) else f"{x:+,.1f} 억")
 
             cols_order = [
                 '수급 판정', '종목명', '종목코드', '현재가',
-                '1년저가대비', '이평이격', '20일등락률', '거래량증가율',
-                '매집봉 일자(폭증률)', '합산순매수', '외인순매수(20일)', '기관순매수(20일)'
+                '1년저가대비', '이평이격', '20일등락률', '거래량비율(60일대비)',
+                '매집봉 일자(폭증률)', '합산순매수'
             ]
+            if has_amt_col:
+                cols_order.append('추정순매수금')
+            cols_order.extend(['외인순매수(20일)', '기관순매수(20일)'])
             st.dataframe(display_df[cols_order], use_container_width=True, hide_index=True)
 
             # 포착 종목 즉시 정밀 진단 이동 편의 기능
@@ -1043,6 +1224,11 @@ elif app_menu == "🎯 200일선 눌림목 포착":
     if st.button("🚀 스캐너 작동", type="primary", use_container_width=True):
         res_df = scan_200_pullback(top_n=scan_lim)
         st.divider()
+        scan_summary = res_df.attrs.get('scan_summary', {})
+        if scan_summary:
+            st.caption(f"스캔 대상 {scan_summary['total']}개 · 조회/분석 성공 {scan_summary['succeeded']}개 · 실패 {scan_summary['failed']}개")
+            if scan_summary['failed']:
+                st.warning('일부 종목 조회에 실패했습니다. 실패한 종목은 결과에서 제외됩니다.')
         if not res_df.empty:
             st.success(f"🎉 {len(res_df)}개의 종목을 포착했습니다.")
             if '현재가' in res_df.columns:
@@ -1050,4 +1236,5 @@ elif app_menu == "🎯 200일선 눌림목 포착":
             if '200일선' in res_df.columns:
                 res_df['200일선'] = res_df['200일선'].apply(lambda x: f"{x:,} 원" if isinstance(x, (int, float)) else str(x))
             st.dataframe(res_df, use_container_width=True, hide_index=True)
-        else: st.warning("조건에 일치하는 종목이 없습니다.")
+        else:
+            st.warning("조건에 일치하는 종목이 없습니다.")

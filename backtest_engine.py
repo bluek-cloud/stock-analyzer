@@ -51,7 +51,7 @@ def match_current_setup(market_ctx, patterns=None, df=None):
     return key, stats
 
 
-def run_stock_backtest(df, setup_type="AUTO", hold_days=20):
+def run_stock_backtest(df, setup_type="AUTO", hold_days=20, is_short_term=True, entry_mode="close", cost_pct=0.0):
     """
     현재 종목의 과거 전체 데이터(DataFrame)에서 특정 셋업의 발생 시점과
     N거래일 경과 후의 실제 수익률, 승률, 손익비를 즉석 시뮬레이션
@@ -65,45 +65,62 @@ def run_stock_backtest(df, setup_type="AUTO", hold_days=20):
         return {'error': '보유 봉 수는 양의 정수여야 합니다.'}
     if setup_type != "AUTO" and setup_type not in SETUP_NAMES:
         return {'error': '지원하지 않는 셋업입니다.'}
+    if entry_mode not in ("close", "next_open"):
+        return {'error': '지원하지 않는 진입 방식입니다.'}
     try:
         df = normalize_price_data(df)
-        setup_signals = build_setup_signals(df)
+        setup_signals = build_setup_signals(df, is_short_term=is_short_term)
     except ValueError as exc:
         return {'error': str(exc)}
-    close, high, low = (pd.to_numeric(df[k]) for k in ('Close', 'High', 'Low'))
+    open_p, close, high, low = (pd.to_numeric(df[k]) for k in ('Open', 'Close', 'High', 'Low'))
     signals = []
-    # Signal-close event study. Overlapping events are retained, not a portfolio simulation.
-    for i in range(20, len(df) - hold_days):
+    max_i = len(df) - hold_days - (1 if entry_mode == "next_open" else 0)
+    last_exit_idx = -1
+    independent_count = 0
+    # Signal-close or next-open event study. Overlapping events are retained alongside independent count.
+    for i in range(20, max_i):
         row = setup_signals.iloc[i]
         matched = bool(row.any()) if setup_type == "AUTO" else bool(row[setup_type])
-        cur_close = close.iloc[i]
         if matched:
-            # 진입 후 hold_days 경과 후 종가 확인
-            exit_close = close.iloc[i + hold_days]
-            ret_pct = ((exit_close - cur_close) / cur_close) * 100
+            if entry_mode == "next_open":
+                entry_idx = i + 1
+                exit_idx = min(i + 1 + hold_days, len(df) - 1)
+                entry_price = float(open_p.iloc[entry_idx])
+                exit_price = float(close.iloc[exit_idx])
+                future_highs = high.iloc[entry_idx : exit_idx + 1]
+                future_lows = low.iloc[entry_idx : exit_idx + 1]
+            else:
+                entry_idx = i
+                exit_idx = i + hold_days
+                entry_price = float(close.iloc[entry_idx])
+                exit_price = float(close.iloc[exit_idx])
+                future_highs = high.iloc[i + 1 : exit_idx + 1]
+                future_lows = low.iloc[i + 1 : exit_idx + 1]
 
-            # 보유 기간 중 최대 상승폭(MFE), 최대 하락폭(MAE)
-            future_highs = high.iloc[i+1 : i+hold_days+1]
-            future_lows = low.iloc[i+1 : i+hold_days+1]
-            mfe_pct = ((future_highs.max() - cur_close) / cur_close) * 100
-            mae_pct = ((cur_close - future_lows.min()) / cur_close) * 100
+            if i > last_exit_idx:
+                independent_count += 1
+                last_exit_idx = exit_idx
 
-            entry_date = df.index[i].strftime('%Y-%m-%d') if hasattr(df.index[i], 'strftime') else str(df.index[i])
-            exit_date = df.index[i + hold_days].strftime('%Y-%m-%d') if hasattr(df.index[i + hold_days], 'strftime') else str(df.index[i + hold_days])
+            ret_pct = ((exit_price - entry_price) / entry_price) * 100 - float(cost_pct)
+            mfe_pct = ((float(future_highs.max()) - entry_price) / entry_price) * 100
+            mae_pct = ((entry_price - float(future_lows.min())) / entry_price) * 100
 
-            entry_p = round(float(cur_close), 2 if cur_close < 1000 else 0)
-            exit_p = round(float(exit_close), 2 if exit_close < 1000 else 0)
-            if entry_p.is_integer() if hasattr(entry_p, 'is_integer') else False:
-                entry_p = int(entry_p)
-            if exit_p.is_integer() if hasattr(exit_p, 'is_integer') else False:
-                exit_p = int(exit_p)
+            entry_date = df.index[entry_idx].strftime('%Y-%m-%d') if hasattr(df.index[entry_idx], 'strftime') else str(df.index[entry_idx])
+            exit_date = df.index[exit_idx].strftime('%Y-%m-%d') if hasattr(df.index[exit_idx], 'strftime') else str(df.index[exit_idx])
+
+            disp_entry = round(entry_price, 2 if entry_price < 1000 else 0)
+            disp_exit = round(exit_price, 2 if exit_price < 1000 else 0)
+            if disp_entry.is_integer() if hasattr(disp_entry, 'is_integer') else False:
+                disp_entry = int(disp_entry)
+            if disp_exit.is_integer() if hasattr(disp_exit, 'is_integer') else False:
+                disp_exit = int(disp_exit)
 
             signals.append({
                 'entry_date': entry_date,
                 'setups': [k for k in SETUP_NAMES if row[k]],
-                'entry_price': entry_p,
+                'entry_price': disp_entry,
                 'exit_date': exit_date,
-                'exit_price': exit_p,
+                'exit_price': disp_exit,
                 'return_pct': round(ret_pct, 2),
                 'mfe_pct': round(mfe_pct, 2),
                 'mae_pct': round(mae_pct, 2),
@@ -129,6 +146,8 @@ def run_stock_backtest(df, setup_type="AUTO", hold_days=20):
 
     return {
         'total_trades': total_count,
+        'independent_trades': independent_count,
+        'is_small_sample': total_count < 10,
         'win_trades': win_count,
         'loss_trades': total_count - win_count,
         'win_rate': round(win_rate, 1),
