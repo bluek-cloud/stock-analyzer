@@ -224,7 +224,8 @@ def generate_rag_analyst_report(stock_info, market_context, api_key=None):
   • MACD 오실레이터: {stock_info.get('macd_diff', 0):.{max(2, decimals)}f}
   • ADX / +DI / -DI: {_fmt_num(stock_info.get('adx'))} / {_fmt_num(stock_info.get('plus_di'))} / {_fmt_num(stock_info.get('minus_di'))}
   • 상대 거래량(Vol Ratio): {stock_info.get('vol_ratio', 100):.0f}% | OBV 수급 추세: {stock_info.get('obv_trend', '미확인')}
-  • ATR(예상 변동폭): {_fmt_price(stock_info.get('atr', 0))}
+  • ATR(예상 변동폭): {_fmt_price(stock_info.get('atr', 0))} (변동성 기준 권장 비중: {stock_info.get('recommended_weight_pct', 0):.1f}%)
+  • 대표 시장 지수 환경: {stock_info.get('market_index_label', '미확인')}
   • 상승 다이버전스 감지: {'예 (포착됨)' if market_context.get('bullish_div') else '아니오'}
   • 함정/투매 경보: 투매={'예' if market_context.get('is_falling_knife') else '아니오'}, 불트랩={'예' if market_context.get('is_bull_trap') else '아니오'}, 베어트랩={'예' if market_context.get('is_bear_trap') else '아니오'}
   • 룰 엔진 1차 제안 포지션: {stock_info.get('rule_position', '-')}

@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-SIGNAL_VERSION = "3"
+SIGNAL_VERSION = "4"
 SETUP_NAMES = {
     "BULLISH_DIVERGENCE": "RSI/OBV 상승 다이버전스",
     "BOLLINGER_SQUEEZE_BREAKOUT": "볼린저 스퀴즈 거래량 동반 상방 돌파",
@@ -37,7 +37,19 @@ def normalize_price_data(df):
             or (prices <= 0).any().any() or (out["Volume"] < 0).any()):
         raise ValueError("가격 또는 거래량에 결측값·비정상 값이 있습니다.")
     integral = prices.eq(np.floor(prices)).all(axis=1)
-    tolerance = np.minimum(np.where(integral, 1., .01), prices.min(axis=1) * .001)
+    min_p = prices.min(axis=1)
+    tolerance = np.minimum(np.where(integral, 1., .01), min_p * .001)
+    # Allow 1 KRX tick discrepancy ONLY when all four OHLC quotes are exact KRX tick multiples.
+    krx_tick = pd.Series(
+        np.select(
+            [min_p < 2000, min_p < 5000, min_p < 20000, min_p < 50000, min_p < 200000, min_p < 500000],
+            [1.0, 5.0, 10.0, 50.0, 100.0, 500.0],
+            default=1000.0,
+        ),
+        index=prices.index,
+    )
+    tick_aligned = integral & (min_p >= 2000) & prices.mod(krx_tick, axis=0).eq(0).all(axis=1)
+    tolerance = np.where(tick_aligned, np.maximum(tolerance, krx_tick), tolerance)
     body_high = out[['Open', 'Close']].max(axis=1)
     body_low = out[['Open', 'Close']].min(axis=1)
     high_gap = body_high - out['High']
@@ -53,34 +65,128 @@ def normalize_price_data(df):
     return out
 
 
-def prepare_setup_data(df):
-    out = normalize_price_data(df)
-    close = out["Close"]
-    for period in (5, 20, 60, 200):
-        out[f"MA{period}"] = close.rolling(period).mean()
+def compute_core_indicators(df):
+    """Single source of truth for all technical indicators (causal, warmup-safe)."""
+    if df.empty or len(df) < 2:
+        return df.copy()
+    out = df.copy()
+    close = out["Close"].squeeze()
+
+    for period in (5, 20, 60, 120, 200):
+        out[f"MA{period}"] = close.rolling(window=period).mean()
+
     delta = close.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
+    gain = delta.where(delta > 0, 0.0).where(delta.notna())
+    loss = (-delta.where(delta < 0, 0.0)).where(delta.notna())
     avg_gain = gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
     avg_loss = loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
     valid_rsi = avg_gain.notna() & avg_loss.notna()
-    rsi = 100 - 100 / (1 + avg_gain / (avg_loss + 1e-10))
-    out["RSI"] = rsi.mask(valid_rsi & (avg_gain == 0) & (avg_loss == 0), 50.)
+    both_zero = valid_rsi & (avg_gain == 0) & (avg_loss == 0)
+    rs = avg_gain / (avg_loss + 1e-10)
+    rsi = 100 - (100 / (1 + rs))
+    out["RSI"] = rsi.mask(both_zero, 50.0)
+
+    exp1 = close.ewm(span=12, adjust=False).mean()
+    exp2 = close.ewm(span=26, adjust=False).mean()
+    out["MACD"] = exp1 - exp2
+    out["Signal"] = out["MACD"].ewm(span=9, adjust=False).mean()
+
     tr = pd.concat([
         out["High"] - out["Low"],
         (out["High"] - close.shift(1)).abs(),
         (out["Low"] - close.shift(1)).abs(),
     ], axis=1).max(axis=1)
     out["ATR"] = tr.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-    out["OBV"] = (np.sign(delta).fillna(0) * out["Volume"]).cumsum()
-    out["OBV_MA10"] = out["OBV"].rolling(10).mean()
-    std = close.rolling(20).std()
-    out["BB_Upper"] = out["MA20"] + 2 * std
-    out["BB_Lower"] = out["MA20"] - 2 * std
-    out["BBW"] = 4 * std / (out["MA20"] + 1e-10) * 100
-    out["Prior_Vol20"] = out["Volume"].shift(1).rolling(20).mean()
-    out["Prior_Vol5"] = out["Volume"].shift(1).rolling(5).mean()
+
+    out["STD"] = close.rolling(window=20).std()
+    out["BB_Upper"] = out["MA20"] + (out["STD"] * 2)
+    out["BB_Lower"] = out["MA20"] - (out["STD"] * 2)
+    out["BBW"] = (out["BB_Upper"] - out["BB_Lower"]) / (out["MA20"] + 1e-10) * 100
+
+    direction = np.sign(delta).fillna(0)
+    out["OBV"] = (out["Volume"] * direction).cumsum()
+    out["OBV_MA10"] = out["OBV"].rolling(window=10).mean()
+    out["OBV_MA20"] = out["OBV"].rolling(window=20).mean()
+
+    out["Prior_Vol5"] = out["Volume"].shift(1).rolling(window=5).mean()
+    out["Prior_Vol20"] = out["Volume"].shift(1).rolling(window=20).mean()
+    out["Vol_MA5"] = out["Volume"].rolling(window=5).mean()
+    out["Vol_MA20"] = out["Volume"].rolling(window=20, min_periods=5).mean()
+    vol_ma20_prev = out["Volume"].shift(1).rolling(window=20, min_periods=5).mean()
+    vol_base = vol_ma20_prev.fillna(out["Vol_MA20"])
+    out["Vol_Ratio"] = np.where(vol_base > 0, (out["Volume"] / vol_base) * 100.0, np.nan)
+    if "Bar_Days" in out.columns and len(out) > 0:
+        last_days = out["Bar_Days"].iloc[-1]
+        if not pd.isna(last_days) and 0.2 <= float(last_days) < 5.0 and not pd.isna(out["Vol_Ratio"].iloc[-1]):
+            out.iloc[-1, out.columns.get_loc("Vol_Ratio")] = float(out["Vol_Ratio"].iloc[-1]) * (5.0 / float(last_days))
+    elif "Vol_Scale" in out.columns and len(out) > 0:
+        last_scale = out["Vol_Scale"].iloc[-1]
+        if not pd.isna(last_scale) and float(last_scale) > 1.0 and not pd.isna(out["Vol_Ratio"].iloc[-1]):
+            out.iloc[-1, out.columns.get_loc("Vol_Ratio")] = float(out["Vol_Ratio"].iloc[-1]) * float(last_scale)
+
+    high_diff, low_diff = out["High"].diff(), -out["Low"].diff()
+    raw_plus_dm = pd.Series(np.where((high_diff > low_diff) & (high_diff > 0), high_diff, 0.0), index=out.index).where(high_diff.notna())
+    raw_minus_dm = pd.Series(np.where((low_diff > high_diff) & (low_diff > 0), low_diff, 0.0), index=out.index).where(low_diff.notna())
+    plus_dm = raw_plus_dm.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    minus_dm = raw_minus_dm.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    plus_di = 100 * (plus_dm / (out["ATR"] + 1e-10))
+    minus_di = 100 * (minus_dm / (out["ATR"] + 1e-10))
+    dx = 100 * abs(plus_di - minus_di) / (plus_di + minus_di + 1e-10)
+    out["ADX"] = dx.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    out["+DI"], out["-DI"] = plus_di, minus_di
     return out
+
+
+def detect_candle_patterns(df):
+    """Single source of truth for latest-bar reversal/warning candlestick patterns."""
+    if len(df) < 3:
+        return []
+    latest = df.iloc[-1]
+    prev = df.iloc[-2]
+    vol_val = float(latest["Volume"]) if "Volume" in latest and not pd.isna(latest["Volume"]) else 0.0
+    if vol_val <= 0:
+        return []
+
+    patterns = []
+    atr_val = float(latest["ATR"]) if "ATR" in latest and not pd.isna(latest["ATR"]) else 0.0
+    body = abs(float(latest["Open"]) - float(latest["Close"]))
+    candle_range = float(latest["High"]) - float(latest["Low"])
+    lower_shadow = min(float(latest["Open"]), float(latest["Close"])) - float(latest["Low"])
+    upper_shadow = float(latest["High"]) - max(float(latest["Open"]), float(latest["Close"]))
+    has_sig_span = (atr_val <= 0) or (candle_range >= atr_val * 0.5)
+    has_sig_body = (atr_val <= 0) or (body >= atr_val * 0.4)
+
+    if candle_range > 0 and has_sig_span:
+        is_pullback = (not pd.isna(latest.get("MA20", np.nan)) and latest["Close"] <= latest["MA20"]) or (
+            len(df) >= 6 and latest["Close"] < df["Close"].iloc[-6]
+        )
+        if body <= candle_range * 0.35 and lower_shadow >= candle_range * 0.5 and upper_shadow <= candle_range * 0.15:
+            if is_pullback:
+                patterns.append("🔨 망치형 (바닥권 반등 신호)")
+            else:
+                patterns.append("⚠️ 교수형 (고점 경고 신호)")
+        elif body <= candle_range * 0.35 and upper_shadow >= candle_range * 0.5 and lower_shadow <= candle_range * 0.15 and not is_pullback:
+            patterns.append("🌠 유성형 (고점 저항 경고)")
+
+    prev_body = abs(float(prev["Open"]) - float(prev["Close"]))
+    is_pullback_prev = (not pd.isna(prev.get("MA20", np.nan)) and prev["Close"] <= prev["MA20"]) or (
+        len(df) >= 7 and prev["Close"] < df["Close"].iloc[-7]
+    )
+    is_extended_prev = (not pd.isna(prev.get("MA20", np.nan)) and prev["Close"] >= prev["MA20"]) or (
+        len(df) >= 7 and prev["Close"] > df["Close"].iloc[-7]
+    )
+    if prev["Close"] < prev["Open"] and latest["Close"] > latest["Open"] and is_pullback_prev and has_sig_body:
+        if latest["Open"] <= prev["Close"] and latest["Close"] >= prev["Open"] and body >= prev_body:
+            patterns.append("🚀 상승 장악형 (추세 반전)")
+    elif prev["Close"] > prev["Open"] and latest["Close"] < latest["Open"] and is_extended_prev and has_sig_body:
+        if latest["Open"] >= prev["Close"] and latest["Close"] <= prev["Open"] and body >= prev_body:
+            patterns.append("🚨 하락 장악형 (하락 반전 경고)")
+    return patterns
+
+
+def prepare_setup_data(df):
+    out = normalize_price_data(df)
+    return compute_core_indicators(out)
 
 
 def detect_falling_knife_series(d, is_short_term=True, vol_ratio_override=None):
@@ -204,12 +310,15 @@ def build_setup_signals(df, is_short_term=True):
     min_span = d["ATR"].isna() | (span >= d["ATR"] * 0.5)
     vol_ok = d["Prior_Vol20"].isna() | (d["Prior_Vol20"] <= 0) | (v >= d["Prior_Vol20"] * 0.8)
 
+    above_ma200 = d["MA200"].isna() | (c >= d["MA200"])
+    above_ma60 = d["MA60"].isna() | (c >= d["MA60"])
+
     signals = pd.DataFrame(index=d.index)
     signals["BULLISH_DIVERGENCE"] = [bullish_divergence_at(d, i) for i in range(len(d))]
-    signals["BOLLINGER_SQUEEZE_BREAKOUT"] = recent_squeeze & volume_breakout & bullish & strong_close & (c > d["BB_Upper"]) & (c.shift(1) <= d["BB_Upper"].shift(1))
+    signals["BOLLINGER_SQUEEZE_BREAKOUT"] = recent_squeeze & volume_breakout & bullish & strong_close & (c > d["BB_Upper"]) & (c.shift(1) <= d["BB_Upper"].shift(1)) & (c > prior_high) & above_ma60
     signals["BULLISH_ENGULFING"] = (c.shift(1) < o.shift(1)) & bullish & (o <= c.shift(1)) & (c >= o.shift(1)) & (body >= body.shift(1)) & pullback_prev & min_body & vol_ok
     pullback = (c <= d["MA20"]) | (c < c.shift(5))
-    signals["HAMMER_BOTTOM"] = (span > 0) & (body <= span * .35) & (pd.concat([o, c], axis=1).min(axis=1) - l >= span * .5) & (h - pd.concat([o, c], axis=1).max(axis=1) <= span * .15) & pullback & min_span
+    signals["HAMMER_BOTTOM"] = (span > 0) & (body <= span * .35) & (pd.concat([o, c], axis=1).min(axis=1) - l >= span * .5) & (h - pd.concat([o, c], axis=1).max(axis=1) <= span * .15) & pullback & min_span & above_ma200 & vol_ok
     signals["MA200_PULLBACK"] = (d["MA200"] > d["MA200"].shift(10)) & (c >= d["MA200"]) & (near200 | near200.shift(1).eq(True)) & bullish & cross5 & vol_ok
     signals["BOX_BREAKOUT"] = box & volume_breakout & bullish & strong_close & (c > prior_high)
 

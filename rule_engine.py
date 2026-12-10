@@ -45,57 +45,67 @@ def load_rules(force_reload=False):
 # ==========================================
 # 2. 시장 국면(Regime) 판정 엔진
 # ==========================================
-def evaluate_market_regime(df, latest):
-    """차트 지표를 기반으로 시장 국면(Regime)을 자동 판정"""
-    if len(df) < 30:
-        return "데이터 수집/안정화 중"
+def _step_regime(row, prev_row, q15, prev_q15, prev_regime):
+    """단일 봉의 인과적 국면 전이 (히스테리시스 완충 대역 적용)"""
+    close = float(row['Close'])
+    open_ = float(row['Open']) if 'Open' in row and not pd.isna(row['Open']) else close
+    prev_close = float(prev_row['Close'])
+    ma20 = float(row['MA20']) if 'MA20' in row and not pd.isna(row['MA20']) else None
+    ma60 = float(row['MA60']) if 'MA60' in row and not pd.isna(row['MA60']) else None
+    adx = float(row['ADX']) if 'ADX' in row and not pd.isna(row['ADX']) else None
+    prev_adx = float(prev_row['ADX']) if 'ADX' in prev_row and not pd.isna(prev_row['ADX']) else None
+    p_di = float(row['+DI']) if '+DI' in row and not pd.isna(row['+DI']) else 0.0
+    m_di = float(row['-DI']) if '-DI' in row and not pd.isna(row['-DI']) else 0.0
+    vol_ratio = float(row['Vol_Ratio']) if 'Vol_Ratio' in row and not pd.isna(row['Vol_Ratio']) else 0.0
+    bbw = float(row['BBW']) if 'BBW' in row and not pd.isna(row['BBW']) else None
+    prev_bbw = float(prev_row['BBW']) if 'BBW' in prev_row and not pd.isna(prev_row['BBW']) else None
+    atr = float(row['ATR']) if 'ATR' in row and not pd.isna(row['ATR']) else 0.0
 
-    close = float(latest['Close'])
-    open_ = float(latest['Open']) if 'Open' in latest and not pd.isna(latest['Open']) else close
-    prev_close = float(df['Close'].iloc[-2]) if len(df) >= 2 else close
-    ma20 = float(latest['MA20']) if 'MA20' in latest and not pd.isna(latest['MA20']) else None
-    ma60 = float(latest['MA60']) if 'MA60' in latest and not pd.isna(latest['MA60']) else None
-    adx = float(latest['ADX']) if 'ADX' in latest and not pd.isna(latest['ADX']) else None
-    prev_adx = float(df['ADX'].iloc[-2]) if len(df) >= 2 and 'ADX' in df.columns and not pd.isna(df['ADX'].iloc[-2]) else None
-    p_di = float(latest['+DI']) if '+DI' in latest and not pd.isna(latest['+DI']) else 0.0
-    m_di = float(latest['-DI']) if '-DI' in latest and not pd.isna(latest['-DI']) else 0.0
-    vol_ratio = float(latest['Vol_Ratio']) if 'Vol_Ratio' in latest and not pd.isna(latest['Vol_Ratio']) else 0.0
-    bbw = float(latest['BBW']) if 'BBW' in latest and not pd.isna(latest['BBW']) else None
-    atr = float(latest['ATR']) if 'ATR' in latest and not pd.isna(latest['ATR']) else 0.0
-
-    # 1. 변동성 폭발 (스퀴즈보다 우선 평가 + 방향성·가격확장 검증)
-    has_rising_adx = (adx is not None) and (prev_adx is not None) and (adx > prev_adx) and (adx > 20)
+    # 1. 변동성 폭발 (강화된 가격 확장 + 방향 일치 검증)
+    has_rising_adx = (adx is not None) and (prev_adx is not None) and (adx > prev_adx) and (adx > 22.0)
     price_change = abs(close - prev_close)
-    has_price_expansion = (price_change >= atr * 1.2) if atr > 0 else (prev_close > 0 and (price_change / prev_close) >= 0.03)
-    if vol_ratio >= 150 and has_rising_adx and has_price_expansion:
+    has_price_expansion = (price_change >= atr * 1.5) if atr > 0 else (prev_close > 0 and (price_change / prev_close) >= 0.035)
+    if vol_ratio >= 160.0 and has_rising_adx and has_price_expansion:
         bullish_burst = (close > prev_close) and (close > open_) and (p_di >= m_di or (ma20 is not None and close > ma20))
         bearish_burst = (close < prev_close) and (close < open_) and (m_di >= p_di)
         if bullish_burst or bearish_burst:
             return "변동성 폭발"
 
-    # 2. 볼린저 밴드 스퀴즈 (거래정지 0-BBW 제외 120봉 하위 15% 기준, 추세 미폭발 상태)
-    if bbw is not None and 'BBW' in df.columns:
-        bbw_series = df['BBW'].where(df['Volume'] > 0) if 'Volume' in df.columns else df['BBW']
-        valid_bbw = bbw_series.dropna()
-        if len(valid_bbw) >= 120:
-            q15 = float(valid_bbw.iloc[-120:].quantile(0.15))
-            if bbw <= q15 * 1.05 and (adx is None or adx < 25):
+    # 2. 볼린저 밴드 스퀴즈 (진입 2봉 확인 / 이탈 완충 히스테리시스)
+    if bbw is not None and q15 is not None and not pd.isna(q15):
+        if prev_regime == "에너지 응축 (스퀴즈)":
+            if bbw <= q15 * 1.15 and (adx is None or adx < 25.0):
+                return "에너지 응축 (스퀴즈)"
+        else:
+            prev_tight = (prev_bbw is not None and prev_q15 is not None and not pd.isna(prev_q15) and prev_bbw <= prev_q15 * 1.05)
+            if bbw <= q15 * 1.02 and (adx is None or adx < 22.0) and prev_tight:
                 return "에너지 응축 (스퀴즈)"
 
-    # 3. ADX 및 이평선 배열 기반 추세 vs 횡보 판정
+    # 3. ADX(17/22) 및 이평선 배열 히스테리시스 기반 추세 vs 횡보
     has_valid_ma = (ma20 is not None) and (ma60 is not None)
     if has_valid_ma:
-        if adx is not None and adx < 20:
-            if close < ma60 * 0.97 and close < ma20 and m_di > p_di:
-                return "약세 추세"
-            return "횡보 박스"
+        if close < ma60 * 0.97 and close < ma20 and m_di > p_di:
+            return "약세 추세"
+        if adx is not None:
+            if adx < 17.0:
+                return "횡보 박스"
+            if adx < 22.0 and prev_regime in (None, "횡보 박스", "에너지 응축 (스퀴즈)"):
+                return "횡보 박스"
         if ma20 >= ma60 and close >= ma60:
+            if prev_regime == "강세 추세":
+                return "강세 추세" if (close >= ma20 * 0.985 and m_di <= p_di + 2.5) else "상승 조정"
+            if prev_regime == "상승 조정":
+                return "강세 추세" if (close >= ma20 * 1.005 and p_di > m_di + 1.0) else "상승 조정"
             return "강세 추세" if (p_di > m_di and close >= ma20) else "상승 조정"
         if close < ma60 and (ma20 < ma60 or (close < ma20 and m_di > p_di)):
             return "약세 추세"
         return "횡보 박스"
     elif ma20 is not None:
-        if adx is not None and adx >= 20:
+        if adx is not None:
+            if adx < 17.0:
+                return "횡보 박스"
+            if adx < 22.0 and prev_regime in (None, "횡보 박스", "에너지 응축 (스퀴즈)"):
+                return "횡보 박스"
             if close >= ma20 and p_di > m_di:
                 return "강세 추세"
             if close < ma20 and m_di > p_di:
@@ -103,6 +113,30 @@ def evaluate_market_regime(df, latest):
         return "횡보 박스"
 
     return "횡보 박스"
+
+
+def evaluate_market_regime(df, latest):
+    """차트 지표를 기반으로 히스테리시스(Schmitt Trigger)가 적용된 시장 국면(Regime) 판정"""
+    if len(df) < 30:
+        return "데이터 수집/안정화 중"
+
+    if 'BBW' in df.columns:
+        bbw_active = df['BBW'].where(df['Volume'] > 0) if 'Volume' in df.columns else df['BBW']
+        q15_series = bbw_active.rolling(120, min_periods=120).quantile(0.15)
+    else:
+        q15_series = pd.Series(np.nan, index=df.index)
+
+    n = len(df)
+    start_idx = max(1, n - 25)
+    regime = None
+    for idx in range(start_idx, n):
+        row = latest if idx == n - 1 else df.iloc[idx]
+        prev_row = df.iloc[idx - 1]
+        q15 = q15_series.iloc[idx]
+        prev_q15 = q15_series.iloc[idx - 1]
+        regime = _step_regime(row, prev_row, q15, prev_q15, regime)
+
+    return regime or "횡보 박스"
 
 
 # ==========================================
@@ -129,10 +163,14 @@ def evaluate_strategy(ctx):
     box_pos = ctx['box_pos']
     vol_ratio = ctx['vol_ratio']
     rsi = ctx['rsi']
+    prev_rsi = ctx.get('prev_rsi', rsi)
     adx = ctx['adx']
     adx_valid = not pd.isna(adx)
     is_bull_trap = ctx.get('is_bull_trap', False)
     weekly_bullish = ctx.get('weekly_bullish', None)
+    below_ma200 = ctx.get('below_ma200', False)
+    rr_ratio = ctx.get('rr_ratio', None)
+    market_risk_off = ctx.get('market_risk_off', None)
 
     is_healthy_new_high = (res == 0 and close > prev_close and close >= open_ and not is_bull_trap)
 
@@ -149,8 +187,8 @@ def evaluate_strategy(ctx):
             else:
                 pos, strategy = "⚖️ 방향성 대기 (관망)", "볼린저 밴드 극도 수축 상태. 뚜렷한 방향성 분출 전까지 관망하십시오."
         elif regime == "횡보 박스":
-            if box_pos <= 35 or bullish_div:
-                pos, strategy = "🟠 박스권 하단 매수", "박스권 하단 지지 확인 및 반전 시그널 발생. 상단을 목표로 한 단기 스윙 전략이 유효합니다."
+            if bullish_div and not below_ma200:
+                pos, strategy = "🟠 박스권 하단 반등 탐색", "200일선 위 박스권 하단에서 상승 다이버전스가 확인되었습니다. 저항선까지 보수적 분할 스윙이 가능합니다."
             elif box_pos >= 65:
                 if obv_rising and vol_ratio >= 100:
                     pos, strategy = "🟠 돌파 기대 (보유)", "저항선 근접했으나 긍정적 수급과 거래량 유입 중. 돌파 여부를 예의주시하며 홀딩을 권장합니다."
@@ -158,13 +196,12 @@ def evaluate_strategy(ctx):
                     pos, strategy = "⚖️ 저항 돌파 탐색 (관망)", "수급(OBV)은 양호하나 돌파를 확정짓기엔 거래량이 부족합니다. [신규] 돌파 확인 전까지 추격 매수를 자제하십시오. [보유자] 거래량 동반 돌파 시 홀딩하고, 저항 맞고 음봉 이탈 시에만 분할 익절로 대응하십시오."
                 else:
                     pos, strategy = "🔵 단기 박스권 상단 매도", "저항선 부근이나 수급(OBV)마저 이탈 중입니다. 돌파 가능성이 낮으므로 리스크 관리를 위해 비중 축소를 권장합니다."
-            elif close > ma20 and obv_rising:
-                pos, strategy = "🟠 박스권 중심 반등 공략", "박스권 중간 지대이나 중심선(20일선)을 회복하며 수급이 유입되고 있습니다. 박스 상단을 목표로 한 짧은 스윙이 가능합니다."
             else:
-                pos, strategy = "⚖️ 단기 관망", "박스권 중간 지대 위치. 뚜렷한 타점 도달 전까지 진입을 자제하십시오."
+                pos, strategy = "⚖️ 단기 관망", "추세가 부재한 횡보 박스권입니다. 상단 돌파(거래량 동반) 또는 200일선 위 다이버전스 확인 전까지 관망을 권장합니다."
         elif regime == "강세 추세":
-            if rsi <= 55 or bullish_div:
-                pos, strategy = "🔴 추세 눌림목 적극 매수", "강한 상승 추세 속 건전한 눌림목 발생. 확률 높은 매수 타점으로 평가됩니다."
+            pullback_rebound = (42 <= rsi <= 58 and rsi > prev_rsi and close > open_ and close > prev_close and obv_rising)
+            if (bullish_div or pullback_rebound) and not below_ma200:
+                pos, strategy = "🔴 추세 눌림목 적극 매수", "강한 상승 추세 속 눌림목 이후 양봉 반전과 수급 재유입이 확인되었습니다. 확률 높은 매수 타점으로 평가됩니다."
             elif rsi >= 70 and adx_valid and adx < 30:
                 pos, strategy = "🔵 분할 익절", "단기 과열권 진입이며 추세 강도(ADX)도 약해지고 있습니다. 수익 보호를 위해 보유 비중 분할 실현을 권장합니다."
             elif rsi >= 70 and adx_valid and adx >= 30:
@@ -172,10 +209,11 @@ def evaluate_strategy(ctx):
             else:
                 pos, strategy = "🟠 추세 보유 (홀딩)", "우상향 흐름 진행 중. 상승 추세 이탈 전까지 지속 보유하여 수익을 극대화하십시오."
         elif regime == "상승 조정":
-            if bullish_div or (close > open_ and close > prev_close and obv_rising):
-                pos, strategy = "🔴 추세 눌림목 적극 매수", "상승 추세 속 건전한 눌림목 이후 수급과 양봉 반등이 확인되었습니다. 확률 높은 매수 타점으로 평가됩니다."
+            reclaimed_ma20 = (close >= ma20 and close > open_ and close > prev_close and obv_rising)
+            if (bullish_div or reclaimed_ma20) and not below_ma200:
+                pos, strategy = "🟠 눌림목 반등 탐색 (분할)", "200일선 위 상승 조정 구간에서 20일선 회복·수급 반전이 확인되었습니다. 보수적 분할 진입으로 대응하십시오."
             else:
-                pos, strategy = "⚖️ 눌림목 지지 확인 대기 (관망)", "상승 추세 내 단기 조정(숨고르기) 구간입니다. 양봉 반전과 수급 재유입 확인 후 진입을 권장합니다."
+                pos, strategy = "⚖️ 눌림목 지지 확인 대기 (관망)", "상승 추세 내 조정(또는 고점 꺾임 초입) 구간입니다. 20일선 안착과 양봉 반전 확인 전까지 관망을 권장합니다."
         elif regime == "약세 추세":
             if rsi >= 45 and close > prev_close:
                 if obv_rising and vol_ratio > 100:
@@ -196,9 +234,26 @@ def evaluate_strategy(ctx):
         else:
             pos, strategy = "⚖️ 단기 관망", "뚜렷한 추세나 타점이 부재한 변곡점 구간입니다. 명확한 방향성 확인 후 대응하십시오."
 
+        hold_positions = {"🟠 추세 보유 (홀딩)", "🟠 돌파 기대 (보유)"}
         if is_bull_trap and (pos.startswith("🔴") or pos.startswith("🟠")):
             pos = "⚖️ 가짜 돌파 경계 (관망)"
             strategy = "상방 돌파가 포착되었으나 거래량 부진 또는 긴 윗꼬리(Bull Trap 징후)가 동반되었습니다. 추격 매수를 자제하고 안착 여부를 확인하십시오."
+        elif market_risk_off is True and pos.startswith("🔴"):
+            if "신고가" in pos:
+                pos = "🟠 신고가 보유 (시장 하락 경계)"
+                strategy += " (주의: 대표 지수가 20·60일선 아래 하락 국면(Risk-Off)이므로 익절 기준을 타이트하게 관리하십시오.)"
+            else:
+                pos = "⚖️ 시장 하락장 신규 진입 보류 (관망)"
+                strategy = "개별 차트는 긍정적이나 시장 대표 지수가 20·60일선 아래 하락 국면(Risk-Off)입니다. 지수 안정화 확인 전까지 신규 공격 매수를 보류하십시오."
+        elif rr_ratio is not None and pos.startswith("🔴") and "신고가" not in pos and rr_ratio < 1.0:
+            pos = "⚖️ 저항 근접·손익비 열위 (관망)"
+            strategy = f"1차 저항선까지의 상승 여력이 손절폭(1.5×ATR)보다 작아 예상 손익비({rr_ratio:.2f}:1)가 불리합니다. 저항 돌파 안착 또는 눌림 확인 후 접근하십시오."
+        elif rr_ratio is not None and pos.startswith("🟠") and pos not in hold_positions and rr_ratio < 0.8:
+            pos = "⚖️ 저항 근접·손익비 열위 (관망)"
+            strategy = f"1차 저항선과의 간격이 좁아 예상 손익비({rr_ratio:.2f}:1)가 불리합니다. 돌파 확인 또는 충분한 이격 확보 후 진입하십시오."
+        elif below_ma200 and pos.startswith("🔴") and "신고가" not in pos:
+            pos = "🟠 단기 반등 공략 (200일선 하회 주의)"
+            strategy += " (주의: 장기 생명선인 200일 이동평균선 아래에 위치하므로 보수적 단기 대응을 권장합니다.)"
         elif weekly_bullish is False and pos.startswith("🔴") and "신고가" not in pos:
             pos = "🟠 단기 반등 공략 (주봉 역추세 주의)"
             strategy += " (주의: 상위 주봉 추세가 하락/조정 국면이므로 목표 수익률을 낮추고 짧게 대응하십시오.)"
@@ -256,10 +311,25 @@ def reconcile_with_quant_score(pos, strategy, q_score, is_short_term, is_falling
     return pos, strategy
 
 
+def calculate_recommended_weight(pos, close, atr, below_ma200=False, market_risk_off=None, weekly_bullish=None, risk_budget_pct=1.0):
+    """ATR 기반 변동성 역가중 권장 비중(%) 산출 (계좌 1R=1% 리스크 한도 기준, 최대 25%)"""
+    if not (pos.startswith("🔴") or pos.startswith("🟠")):
+        return 0.0
+    if close <= 0 or atr <= 0:
+        return 10.0
+    stop_pct = (1.5 * atr / close) * 100.0
+    if stop_pct <= 0:
+        return 10.0
+    weight = min(25.0, max(2.0, (risk_budget_pct * 100.0) / stop_pct))
+    if below_ma200 or market_risk_off is True or weekly_bullish is False:
+        weight = max(2.0, weight * 0.5)
+    return round(weight, 1)
+
+
 # ==========================================
 # 6. 메인 진입점: 상세 의견 및 심층 진단 리포트 생성
 # ==========================================
-def generate_detailed_opinions(df, sup, res, currency, decimals, is_short_term, time_unit, q_score, *args, patterns=None, weekly_bullish=None, **kwargs):
+def generate_detailed_opinions(df, sup, res, currency, decimals, is_short_term, time_unit, q_score, *args, patterns=None, weekly_bullish=None, market_risk_off=None, market_index_info=None, **kwargs):
     """
     기존 app.py와 100% 호환되는 진입점 함수.
     YAML 룰셋과 규칙 엔진을 통해 시장 국면, 포지션, 전략 및 마크다운 리포트를 생성.
@@ -407,6 +477,17 @@ def generate_detailed_opinions(df, sup, res, currency, decimals, is_short_term, 
     comments['ATR'] = f"예상되는 실질 변동폭(ATR)은 1{time_unit} 평균 **{vol_pct:.1f}% ({atr:,.{decimals}f}{md_currency})** 수준입니다."
 
     # 5. 전략 컨텍스트 구성 및 평가
+    ma200 = float(latest['MA200']) if 'MA200' in latest and not pd.isna(latest['MA200']) else None
+    below_ma200 = bool(ma200 is not None and close < ma200)
+    prev_rsi = float(prev['RSI']) if 'RSI' in prev and not pd.isna(prev['RSI']) else rsi
+    stop_price = max(0.0, close - 1.5 * atr)
+    if res == 0:
+        rr_ratio = None
+    elif res > close and close > stop_price:
+        rr_ratio = (res - close) / (close - stop_price)
+    else:
+        rr_ratio = 0.0
+
     ctx = {
         'is_short_term': is_short_term,
         'is_falling_knife': is_falling_knife,
@@ -418,21 +499,31 @@ def generate_detailed_opinions(df, sup, res, currency, decimals, is_short_term, 
         'regime': regime,
         'bullish_div': bullish_div,
         'ma20': ma20,
+        'ma200': ma200,
+        'below_ma200': below_ma200,
         'obv': obv,
         'simple_prev_obv': simple_prev_obv,
         'obv_rising': obv_rising,
         'box_pos': box_pos,
         'vol_ratio': vol_ratio,
         'rsi': rsi,
+        'prev_rsi': prev_rsi,
         'adx': adx,
         'is_bull_trap': is_bull_trap,
         'is_bear_trap': is_bear_trap,
         'weekly_bullish': weekly_bullish,
+        'rr_ratio': rr_ratio,
+        'market_risk_off': market_risk_off,
     }
     pos, strategy = evaluate_strategy(ctx)
 
     # 6. 퀀트 스코어와 상충 조정
     pos, strategy = reconcile_with_quant_score(pos, strategy, q_score, is_short_term, is_falling_knife, rules)
+
+    stop_pct = (1.5 * atr / close) * 100.0 if (close > 0 and atr > 0) else None
+    rec_weight_pct = calculate_recommended_weight(
+        pos, close, atr, below_ma200=below_ma200, market_risk_off=market_risk_off, weekly_bullish=weekly_bullish
+    )
 
     # 7. AI 리포트 마크다운 조립
     mode_str = "단기 스윙" if is_short_term else "장기 가치투자"
@@ -510,12 +601,21 @@ def generate_detailed_opinions(df, sup, res, currency, decimals, is_short_term, 
     if res == 0:
         ai_op += "• **상방 추세 시나리오:** 저항 없는 신고가 상태입니다. 추세 꺾임 시까지 수익 극대화 관점.\n\n"
     else:
-        ai_op += f"• **상방 돌파 시나리오:** 1차 저항선인 **{res:,.{decimals}f}{md_currency}** 강하게 돌파 시 새로운 상승 추세로 판단, 매수 관점 접근.\n\n"
-    stop_price = max(0, close - 1.5 * atr)
+        rr_txt = f" (예상 손익비 **{rr_ratio:.2f} : 1**)" if rr_ratio is not None else ""
+        ai_op += f"• **상방 돌파 시나리오:** 1차 저항선인 **{res:,.{decimals}f}{md_currency}**{rr_txt} 강하게 돌파 시 새로운 상승 추세로 판단, 매수 관점 접근.\n\n"
     if sup > 0:
         ai_op += f"• **하방 방어 시나리오:** 기계적 손절 라인(1.5×ATR)은 **{stop_price:,.{decimals}f}{md_currency}** 부근, 핵심 지지선은 **{sup:,.{decimals}f}{md_currency}** 입니다. 이탈 시 즉각적 리스크 관리 우선.\n\n"
     else:
         ai_op += f"• **하방 방어 시나리오:** 과거 1년 매물대를 하회한 신저가 영역(지지선 미확인)입니다. 기계적 손절 라인(1.5×ATR) **{stop_price:,.{decimals}f}{md_currency}** 부근을 기준으로 리스크 관리를 최우선하십시오.\n\n"
+    if ma200 is not None:
+        ma200_pos = "위(장기 강세 우위)" if not below_ma200 else "아래(장기 저항 주의)"
+        ai_op += f"• **200{time_unit} 생명선(MA200):** **{ma200:,.{decimals}f}{md_currency}** 대비 현재가는 **{ma200_pos}**에 위치해 있습니다.\n\n"
+    if market_index_info:
+        ai_op += f"• **시장 환경({market_index_info.get('name', '지수')}):** **{market_index_info.get('label', '-')}** (현재 {market_index_info.get('close', 0):,.1f} / 20일선 {market_index_info.get('ma20', 0):,.1f} / 60일선 {market_index_info.get('ma60', 0):,.1f})\n\n"
+    if rec_weight_pct > 0 and stop_pct is not None:
+        ai_op += f"• **변동성 기반 권장 비중 (1R=계좌 1% 리스크):** 예상 손절폭 **-{stop_pct:.1f}%** 기준 최대 **{rec_weight_pct:.1f}%** 이내 분할 투입 권장.\n\n"
+    else:
+        ai_op += "• **변동성 기반 권장 비중:** 신규 매수 보류(0%) — 현금 비중 유지 및 리스크 관리 우선.\n\n"
 
     if bullish_div and not is_falling_knife:
         if regime == "약세 추세":
@@ -532,5 +632,10 @@ def generate_detailed_opinions(df, sup, res, currency, decimals, is_short_term, 
     comments['is_falling_knife_raw'] = is_falling_knife
     comments['is_bull_trap_raw'] = is_bull_trap
     comments['is_bear_trap_raw'] = is_bear_trap
+    comments['rr_ratio_raw'] = rr_ratio
+    comments['below_ma200_raw'] = below_ma200
+    comments['market_risk_off_raw'] = market_risk_off
+    comments['recommended_weight_pct'] = rec_weight_pct
+    comments['stop_pct_raw'] = round(stop_pct, 2) if stop_pct is not None else None
 
     return pos, strategy, comments
