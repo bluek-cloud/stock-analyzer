@@ -6,7 +6,7 @@ import FinanceDataReader as fdr
 from datetime import datetime, timedelta
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import os, io, requests
+import os, io, html, requests
 from llm_analyst import generate_rag_analyst_report
 from backtest_engine import match_current_setup, run_stock_backtest
 from setup_signals import current_setups, normalize_price_data, SETUP_NAMES, SIGNAL_VERSION
@@ -16,7 +16,12 @@ from accumulation_scanner import scan_smart_money_stocks, evaluate_stock_accumul
 # ==========================================
 # 1. 페이지 설정 및 세션 관리 (상태 꼬임 무한루프 버그 패치)
 # ==========================================
-st.set_page_config(page_title="StockMap", layout="wide")
+st.set_page_config(
+    page_title="StockMap | 퀀트 차트 분석",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
 
 if 'target_query' not in st.session_state:
     st.session_state.target_query = None
@@ -31,27 +36,204 @@ if 'main_menu' not in st.session_state:
 if 'nav_target' not in st.session_state:
     st.session_state.nav_target = None
 
-# 모바일 및 데스크톱 가독성 확대를 위해 글자 포인트 스케일업 스타일 시트 적용
+# 모던 반응형 및 다크·라이트·고대비 모드 호환 스코프드 스타일 시트
 st.markdown("""
     <style>
-    .reportview-container .main .block-container { padding-top: 1rem; }
-    [data-testid="stMetric"] { 
-        background-color: rgba(128, 128, 128, 0.1); 
-        padding: 10px; border-radius: 10px; 
-        border: 1px solid rgba(128, 128, 128, 0.2); 
+    :root {
+        color-scheme: light dark;
+        --sm-border: rgba(128, 128, 128, 0.28);
+        --sm-surface: rgba(128, 128, 128, 0.07);
+        --sm-muted: rgba(128, 128, 128, 0.85);
     }
-    .style-box {
-        padding: 12px;
+    @media (prefers-color-scheme: dark) {
+        :root {
+            --sm-border: rgba(200, 210, 225, 0.22);
+            --sm-surface: rgba(200, 210, 225, 0.06);
+            --sm-muted: rgba(210, 220, 235, 0.78);
+        }
+    }
+    .block-container {
+        padding-top: 1.5rem;
+        padding-bottom: 2.5rem;
+    }
+    [data-testid="stMetric"] {
+        background-color: var(--sm-surface);
+        padding: 12px 14px;
+        border-radius: 12px;
+        border: 1px solid var(--sm-border);
+    }
+    [data-testid="stMetricLabel"] {
+        font-size: 0.88rem;
+        font-weight: 600;
+        opacity: 0.88;
+    }
+    [data-testid="stMetricValue"] {
+        font-size: clamp(1.15rem, 1rem + 0.6vw, 1.55rem);
+        font-weight: 700;
+    }
+    .sm-brand {
+        padding: 8px 12px;
+        border-radius: 10px;
+        background-color: var(--sm-surface);
+        border: 1px solid var(--sm-border);
+        margin-bottom: 12px;
+    }
+    .sm-brand-title {
+        font-size: 1.2rem;
+        font-weight: 800;
+        letter-spacing: -0.3px;
+    }
+    .sm-brand-sub {
+        font-size: 0.78rem;
+        color: var(--sm-muted);
+        margin-top: 2px;
+    }
+    .sm-title-row {
+        font-size: clamp(1.35rem, 1.1rem + 1.2vw, 1.9rem);
+        font-weight: 800;
+        line-height: 1.3;
+        margin: 0 0 6px 0;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 8px;
+    }
+    .sm-title-mode {
+        font-size: 0.92rem;
+        font-weight: 500;
+        color: var(--sm-muted);
+    }
+    .sm-pill-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin: 4px 0 12px 0;
+    }
+    .sm-pill {
+        display: inline-flex;
+        align-items: center;
+        border: 1px solid var(--sm-border);
+        background-color: var(--sm-surface);
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-size: 0.84rem;
+        font-weight: 500;
+        line-height: 1.4;
+    }
+    .sm-pill-bull {
+        border-color: rgba(46, 160, 67, 0.45);
+        background-color: rgba(46, 160, 67, 0.10);
+    }
+    .sm-pill-warn {
+        border-color: rgba(229, 57, 53, 0.45);
+        background-color: rgba(229, 57, 53, 0.10);
+    }
+    .sm-pill-info {
+        border-color: rgba(30, 136, 229, 0.40);
+        background-color: rgba(30, 136, 229, 0.08);
+    }
+    .sm-hero {
+        padding: 16px 20px;
+        border-radius: 12px;
+        margin: 8px 0 16px 0;
+        border: 1px solid var(--sm-border);
+    }
+    .sm-hero-head {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 8px;
+    }
+    .sm-hero-kicker {
+        font-size: 0.85rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.8px;
+    }
+    .sm-hero-badge {
+        color: #fff;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        font-weight: 600;
+    }
+    .sm-hero-pos {
+        font-size: clamp(1.15rem, 1rem + 0.5vw, 1.4rem);
+        font-weight: 800;
+        margin-bottom: 6px;
+    }
+    .sm-hero-strat {
+        font-size: 0.98rem;
+        line-height: 1.65;
+        opacity: 0.95;
+    }
+    .sm-chip-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin: 10px 0 16px 0;
+    }
+    .sm-chip-label {
+        font-size: 0.88rem;
+        font-weight: 700;
+        margin-right: 4px;
+    }
+    .sm-chip {
+        background-color: var(--sm-surface);
+        border: 1px solid var(--sm-border);
+        padding: 4px 10px;
         border-radius: 8px;
-        margin-top: 10px;
-        font-size: 0.95rem;
-        line-height: 1.6;
-        background-color: rgba(255, 165, 0, 0.05);
-        border-left: 4px solid #FF8C00;
+        font-size: 0.86rem;
+        font-weight: 500;
     }
-    [data-testid="stMarkdownContainer"] p, [data-testid="stMarkdownContainer"] li {
-        font-size: 1.05rem !important;
-        line-height: 1.6 !important;
+    .sm-chip-bull {
+        background-color: rgba(46, 160, 67, 0.12);
+        border-color: rgba(46, 160, 67, 0.42);
+    }
+    .sm-chip-warn {
+        background-color: rgba(229, 57, 53, 0.12);
+        border-color: rgba(229, 57, 53, 0.42);
+    }
+    .sm-welcome-hero {
+        padding: 22px 24px;
+        border-radius: 14px;
+        border: 1px solid var(--sm-border);
+        background-color: var(--sm-surface);
+        margin-bottom: 16px;
+    }
+    .sm-welcome-title {
+        font-size: clamp(1.35rem, 1.1rem + 1vw, 1.8rem);
+        font-weight: 800;
+        margin-bottom: 6px;
+    }
+    .sm-welcome-sub {
+        font-size: 0.96rem;
+        line-height: 1.6;
+        color: var(--sm-muted);
+    }
+    .sm-ind-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 8px;
+        margin-bottom: 4px;
+    }
+    .sm-ind-title {
+        font-size: 0.98rem;
+        font-weight: 700;
+    }
+    .sm-ind-val {
+        font-size: 0.85rem;
+        font-weight: 600;
+        color: var(--sm-muted);
+    }
+    @media (forced-colors: active) {
+        [data-testid="stMetric"], .sm-brand, .sm-pill, .sm-hero, .sm-chip, .sm-welcome-hero {
+            border: 1px solid CanvasText !important;
+        }
     }
     </style>
     """, unsafe_allow_html=True)
@@ -71,6 +253,14 @@ def on_search_input_change():
 def on_go_analysis_click(code):
     on_recent_click(code)
     st.session_state.nav_target = "📊 단일 종목 심층 분석"
+
+# 메뉴 바로가기 콜백 함수
+def on_nav_menu_click(menu_name):
+    st.session_state.nav_target = menu_name
+
+# 최근 검색 기록 초기화 콜백 함수
+def on_clear_recent_searches():
+    st.session_state.recent_searches = []
 
 # ==========================================
 # 2. 공통 데이터 처리 함수 (3중 안전망 KRX 데이터베이스)
@@ -637,6 +827,13 @@ def scan_200_pullback(top_n=200):
 # 4. 사이드바 및 메인 실행 UI (멀티트랙 메뉴 적용)
 # ==========================================
 with st.sidebar:
+    st.markdown(
+        '<div class="sm-brand">'
+        '<div class="sm-brand-title">📈 StockMap</div>'
+        '<div class="sm-brand-sub">차트 · 수급 · 백테스트 퀀트 분석</div>'
+        '</div>',
+        unsafe_allow_html=True
+    )
     st.header("📌 메뉴 선택")
     menu_options = ["📊 단일 종목 심층 분석", "💎 세력 매집 급등전야 포착", "🎯 200일선 눌림목 포착"]
     if st.session_state.get('nav_target'):
@@ -651,17 +848,23 @@ if app_menu == "📊 단일 종목 심층 분석":
         st.header("⚙️ 분석 설정")
         analyze_mode = st.radio("투자 성향 설정", ["단기 스윙 (6개월 차트/일봉)", "중장기 대세 (2년 차트/주봉)"])
         st.text_input("종목명/코드 입력", placeholder="삼성전자, NVDA 등", key="search_input", on_change=on_search_input_change)
-        if st.button("🚀 분석 실행", type="primary") or st.session_state.trigger_search:
+        if st.button("🚀 분석 실행", type="primary", use_container_width=True) or st.session_state.trigger_search:
             if st.session_state.search_input and not st.session_state.trigger_search:
                 st.session_state.target_query = st.session_state.search_input
             st.session_state.trigger_search = False
         st.divider()
         st.subheader("🕒 최근 검색")
-        for idx, item in enumerate(st.session_state.recent_searches):
-            st.button(f"▪️ {item['display_name']}", key=f"rs_{idx}_{item['query']}", use_container_width=True, on_click=on_recent_click, args=(item['query'],))
+        if st.session_state.recent_searches:
+            for idx, item in enumerate(st.session_state.recent_searches):
+                st.button(f"▪️ {item['display_name']}", key=f"rs_{idx}_{item['query']}", use_container_width=True, on_click=on_recent_click, args=(item['query'],))
+            st.button("🗑️ 검색 기록 비우기", key="btn_clear_recent", use_container_width=True, on_click=on_clear_recent_searches)
+        else:
+            st.caption("검색한 종목이 최근 5개까지 저장됩니다.")
         
         st.divider()
-        with st.expander("🤖 Gemini AI 설정 (무료)", expanded=False):
+        gemini_connected = bool(st.session_state.get("user_gemini_key"))
+        gemini_title = "🤖 Gemini AI 설정 (연결됨 ✅)" if gemini_connected else "🤖 Gemini AI 설정 (무료)"
+        with st.expander(gemini_title, expanded=False):
             st.caption("구글 AI 스튜디오에서 발급받은 무료 API Key를 입력하시면 RAG 기반 심층 리포트를 생성할 수 있습니다. (미입력 시에도 룰 엔진은 100% 작동)")
             user_gemini_key = st.text_input("Gemini API Key", type="password", key="user_gemini_key", placeholder="AIzaSy...")
             st.markdown("[👉 Google AI Studio에서 무료 키 발급 (10초 소요)](https://aistudio.google.com/app/apikey)")
@@ -724,7 +927,9 @@ if app_menu == "📊 단일 종목 심층 분석":
             chart_df = chart_df_daily if is_short_term else chart_df_weekly
             default_days = 180 if is_short_term else 730 
             cur_price = raw_df['Close'].iloc[-1]
-            diff = cur_price - raw_df['Close'].iloc[-2] if len(raw_df) > 1 else 0
+            prev_close = raw_df['Close'].iloc[-2] if len(raw_df) > 1 else cur_price
+            diff = cur_price - prev_close if len(raw_df) > 1 else 0
+            diff_pct = (diff / prev_close * 100.0) if prev_close else 0.0
             last_date_str = str(chart_df.index[-1].date()) if hasattr(chart_df.index[-1], 'date') else str(chart_df.index[-1])[:10]
             data_fingerprint = str(int(pd.util.hash_pandas_object(chart_df, index=True).sum()))
             # 1. 퀀트 스코어 및 패턴/레벨 산출
@@ -746,19 +951,41 @@ if app_menu == "📊 단일 종목 심층 분석":
                 bullish_div = comments.get('bullish_div_raw', False)
                 rec_weight_pct = comments.get('recommended_weight_pct', 0.0)
                 stop_pct_val = comments.get('stop_pct_raw', None)
+                rr_ratio_val = comments.get('rr_ratio_raw', None)
+                atr_val = float(chart_df['ATR'].iloc[-1]) if 'ATR' in chart_df.columns and not pd.isna(chart_df['ATR'].iloc[-1]) else 0.0
+                mech_stop = max(0.0, cur_price - 1.5 * atr_val)
 
                 # ==========================================
-                # A. [결론 우선] 헤더 & 색상 대응 Hero 포지션 카드
+                # A. [결론 우선] 헤더 & 컨텍스트 배지 & Hero 포지션 카드
                 # ==========================================
-                st.markdown(f"## 📑 **{display_name}** <span style='font-size:1.05rem; color:#888; font-weight:normal;'>| {analyze_mode}</span>", unsafe_allow_html=True)
-                status_badges = []
+                st.markdown(
+                    f'<div class="sm-title-row">'
+                    f'<span>📑 {html.escape(str(display_name))}</span>'
+                    f'<span class="sm-title-mode">| {html.escape(str(analyze_mode))}</span>'
+                    f'</div>',
+                    unsafe_allow_html=True
+                )
+
+                pill_items = [
+                    (f"📅 기준일 {last_date_str}" + (f" · ⚡ 장중 {intraday_pct}%" if intraday_scale > 1.0 else ""), "sm-pill")
+                ]
                 if market_idx_info:
-                    status_badges.append(f"🏛️ {market_idx_info['name']}: {market_idx_info['label']}")
+                    idx_cls = "sm-pill sm-pill-warn" if market_idx_info.get('risk_off') else ("sm-pill sm-pill-bull" if "강세장" in str(market_idx_info.get('label', '')) else "sm-pill")
+                    pill_items.append((f"🏛️ {market_idx_info['name']} {market_idx_info['label']}", idx_cls))
                 if rec_weight_pct > 0 and stop_pct_val is not None:
-                    status_badges.append(f"💼 권장 비중(1R=1%): 최대 {rec_weight_pct:.1f}% (손절폭 -{stop_pct_val:.1f}%)")
+                    pill_items.append((f"💼 권장 비중(1R): 최대 {rec_weight_pct:.1f}% (손절 -{stop_pct_val:.1f}%)", "sm-pill sm-pill-info"))
                 else:
-                    status_badges.append("💼 권장 비중: 신규 진입 보류 (0%)")
-                st.caption(" &nbsp;|&nbsp; ".join(status_badges))
+                    pill_items.append(("💼 권장 비중: 신규 진입 보류 (0%)", "sm-pill"))
+                if rr_ratio_val is not None:
+                    rr_cls = "sm-pill sm-pill-bull" if rr_ratio_val >= 1.5 else ("sm-pill sm-pill-warn" if rr_ratio_val < 1.0 else "sm-pill")
+                    pill_items.append((f"⚖️ 예상 손익비 {rr_ratio_val:.2f}:1", rr_cls))
+                if is_short_term and weekly_bullish is not None:
+                    wb_txt = "상승 우위" if weekly_bullish else "하락/조정"
+                    wb_cls = "sm-pill sm-pill-bull" if weekly_bullish else "sm-pill sm-pill-warn"
+                    pill_items.append((f"⏱️ 주봉 추세: {wb_txt}", wb_cls))
+
+                pills_html = "".join([f'<span class="{cls}">{html.escape(str(txt))}</span>' for txt, cls in pill_items])
+                st.markdown(f'<div class="sm-pill-row">{pills_html}</div>', unsafe_allow_html=True)
                 
                 # 포지션 성격에 따른 동적 테마 색상 결정
                 if any(k in pos for k in ["🔴", "신고가", "강세", "확대", "추세 추종", "적극 매수"]):
@@ -779,20 +1006,20 @@ if app_menu == "📊 단일 종목 심층 분석":
                     badge_bg = "#607D8B"
 
                 hero_card_html = f"""
-                <div style="border-left: 6px solid {theme_color}; background-color: {bg_color}; padding: 16px 20px; border-radius: 8px; margin: 8px 0 16px 0;">
-                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                        <span style="font-size: 0.85rem; font-weight: 700; color: {theme_color}; text-transform: uppercase; letter-spacing: 0.8px;">
+                <div class="sm-hero" style="border-left: 6px solid {theme_color}; background-color: {bg_color};">
+                    <div class="sm-hero-head">
+                        <span class="sm-hero-kicker" style="color: {theme_color};">
                             🎯 AI 최종 포지션 & 실전 대응 전략
                         </span>
-                        <span style="background-color: {badge_bg}; color: white; padding: 2px 10px; border-radius: 12px; font-size: 0.8rem; font-weight: 600;">
-                            {regime_label}
+                        <span class="sm-hero-badge" style="background-color: {badge_bg};">
+                            {html.escape(str(regime_label))}
                         </span>
                     </div>
-                    <div style="font-size: 1.35rem; font-weight: 800; margin-bottom: 6px;">
-                        {pos}
+                    <div class="sm-hero-pos">
+                        {html.escape(str(pos))}
                     </div>
-                    <div style="font-size: 1.02rem; line-height: 1.6; opacity: 0.95;">
-                        {strat}
+                    <div class="sm-hero-strat">
+                        {html.escape(str(strat))}
                     </div>
                 </div>
                 """
@@ -803,29 +1030,37 @@ if app_menu == "📊 단일 종목 심층 분석":
                 # ==========================================
                 col_m1, col_m2, col_m3, col_m4 = st.columns(4)
                 with col_m1:
-                    st.metric("현재 주가", f"{cur_price:,.{decimals}f} {currency}", f"{diff:,.{decimals}f} {currency}")
+                    st.metric("현재 주가", f"{cur_price:,.{decimals}f} {currency}", f"{diff:+,.{decimals}f} {currency} ({diff_pct:+.2f}%)")
 
                 with col_m2:
                     q_label = "🔥 적극 매수권" if q_score >= 75 else ("📈 상승 우세" if q_score >= 55 else ("⚖️ 중립/관망" if q_score >= 40 else "❄️ 침체/위험"))
-                    st.metric("💯 퀀트 스코어", f"{q_score}점 / 100", q_label)
+                    st.metric(
+                        "💯 퀀트 스코어",
+                        f"{q_score}점 / 100",
+                        q_label,
+                        delta_color="off",
+                        help="추세·RSI·MACD·OBV·거래량 5대 항목 100점 환산 점수"
+                    )
 
                 with col_m3:
+                    sup_help = f"기계적 ATR 손절 참고가(1.5×ATR): {mech_stop:,.{decimals}f} {currency}" if atr_val > 0 else None
                     if sup > 0:
                         sup_pct = ((sup - cur_price) / cur_price) * 100
-                        st.metric("🛡️ 핵심 지지선 (손절 기준)", f"{sup:,.{decimals}f} {currency}", f"{sup_pct:+.1f}%")
+                        st.metric("🛡️ 핵심 지지선 (손절 기준)", f"{sup:,.{decimals}f} {currency}", f"{sup_pct:+.1f}%", delta_color="off", help=sup_help)
                     elif sup == 0:
-                        st.metric("🛡️ 핵심 지지선 (손절 기준)", "신저가 (하방 개방)", "지지선 미확인 ⚠️")
+                        st.metric("🛡️ 핵심 지지선 (손절 기준)", "신저가 (하방 개방)", "지지선 미확인 ⚠️", delta_color="off", help=sup_help)
                     else:
-                        st.metric("🛡️ 핵심 지지선 (손절 기준)", "데이터 부족", "")
+                        st.metric("🛡️ 핵심 지지선 (손절 기준)", "데이터 부족", "", delta_color="off")
 
                 with col_m4:
+                    res_help = f"1.5×ATR 대비 예상 손익비: {rr_ratio_val:.2f}:1" if rr_ratio_val is not None else None
                     if res > 0:
                         res_pct = ((res - cur_price) / cur_price) * 100
-                        st.metric("🚧 1차 저항선 (목표가)", f"{res:,.{decimals}f} {currency}", f"{res_pct:+.1f}%")
+                        st.metric("🚧 1차 저항선 (목표가)", f"{res:,.{decimals}f} {currency}", f"{res_pct:+.1f}%", delta_color="off", help=res_help)
                     elif res == 0:
-                        st.metric("🚧 1차 저항선 (목표가)", "신고가 (상방 개방)", "저항 없음 ✨")
+                        st.metric("🚧 1차 저항선 (목표가)", "신고가 (상방 개방)", "저항 없음 ✨", delta_color="off")
                     else:
-                        st.metric("🚧 1차 저항선 (목표가)", "데이터 부족", "")
+                        st.metric("🚧 1차 저항선 (목표가)", "데이터 부족", "", delta_color="off")
 
                 # 감지된 핵심 캔들/반전 시그널 칩
                 signal_chips = []
@@ -853,45 +1088,24 @@ if app_menu == "📊 단일 종목 심층 분석":
                         pass
 
                 if signal_chips:
-                    chips_html = "".join([f"<span style='background-color: rgba(128,128,128,0.15); padding: 4px 10px; border-radius: 6px; font-size: 0.88rem; margin-right: 6px; font-weight: 500;'>{c}</span>" for c in signal_chips])
-                    st.markdown(f"<div style='margin-bottom: 18px;'><b>포착된 핵심 시그널:</b> {chips_html}</div>", unsafe_allow_html=True)
+                    chip_spans = []
+                    for c_txt in signal_chips:
+                        c_str = str(c_txt)
+                        if any(k in c_str for k in ["🚨", "투매", "하락", "가짜 돌파", "이탈"]):
+                            c_cls = "sm-chip sm-chip-warn"
+                        elif any(k in c_str for k in ["💎", "🔥", "🚀", "🔨", "상승"]):
+                            c_cls = "sm-chip sm-chip-bull"
+                        else:
+                            c_cls = "sm-chip"
+                        chip_spans.append(f'<span class="{c_cls}">{html.escape(c_str)}</span>')
+                    chips_html = "".join(chip_spans)
+                    st.markdown(f'<div class="sm-chip-row"><span class="sm-chip-label">포착된 핵심 시그널:</span>{chips_html}</div>', unsafe_allow_html=True)
                 else:
-                    st.markdown("<div style='margin-bottom: 12px;'></div>", unsafe_allow_html=True)
+                    st.markdown('<div style="margin-bottom: 12px;"></div>', unsafe_allow_html=True)
 
                 # ==========================================
-                # C. 차트 데이터 준비
+                # C. 차트 공통 설정 및 [근거는 탭으로 정리] 4대 심층 탭 네비게이션
                 # ==========================================
-                f_start = max(chart_df.index[0], datetime.now() - timedelta(days=default_days))
-                p_df = chart_df[chart_df.index >= f_start].copy()
-
-                fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.55, 0.20, 0.25], vertical_spacing=0.03)
-                fig.add_trace(go.Candlestick(
-                    x=p_df.index, open=p_df['Open'], high=p_df['High'], low=p_df['Low'], close=p_df['Close'],
-                    name='주가',
-                    increasing_line_color='#ff3333', increasing_fillcolor='#ff3333',
-                    decreasing_line_color='#3366ff', decreasing_fillcolor='#3366ff'
-                ), row=1, col=1)
-                for ma, clr, dash in [('MA20', 'orange', 'solid'), ('MA60', 'green', 'solid'), ('MA200', '#9C27B0', 'dot')]:
-                    if ma in p_df.columns:
-                        fig.add_trace(go.Scatter(x=p_df.index, y=p_df[ma], name=ma, line=dict(color=clr, width=1, dash=dash)), row=1, col=1)
-                fig.add_trace(go.Scatter(x=p_df.index, y=p_df['RSI'], name='RSI', line=dict(color='#00BFFF', width=1.5)), row=2, col=1)
-                colors = ['#ff3333' if c >= o else '#3366ff' for c, o in zip(p_df['Close'], p_df['Open'])]
-                fig.add_trace(go.Bar(x=p_df.index, y=p_df['Volume'], name='거래량', marker_color=colors), row=3, col=1)
-                fig.update_layout(height=560, margin=dict(t=10, b=10, l=0, r=0), hovermode='x unified', showlegend=False, dragmode=False)
-                fig.update_xaxes(rangeslider=dict(visible=False), fixedrange=True)
-                fig.update_yaxes(fixedrange=True)
-                if is_short_term:
-                    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
-
-                ofig = None
-                if 'OBV' in p_df.columns:
-                    ofig = go.Figure(data=[go.Scatter(x=p_df.index, y=p_df['OBV'], fill='tozeroy', line=dict(color='purple'))])
-                    ofig.update_layout(height=350, margin=dict(t=10, b=10, l=0, r=0), dragmode=False)
-                    ofig.update_xaxes(fixedrange=True)
-                    ofig.update_yaxes(fixedrange=True)
-                    if is_short_term:
-                        ofig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
-
                 chart_config = {
                     'displayModeBar': False,
                     'scrollZoom': False,
@@ -899,9 +1113,6 @@ if app_menu == "📊 단일 종목 심층 분석":
                     'showAxisDragHandles': False
                 }
 
-                # ==========================================
-                # D. [근거는 탭으로 정리] 4대 심층 탭 네비게이션
-                # ==========================================
                 tab_chart, tab_indicator, tab_backtest, tab_rag = st.tabs([
                     "📈 종합 차트 & 수급",
                     "🔬 6대 지표 정밀 진단 & 리포트",
@@ -911,6 +1122,126 @@ if app_menu == "📊 단일 종목 심층 분석":
 
                 # --- TAB 1: 차트 및 수급 ---
                 with tab_chart:
+                    cc1, cc2, cc3 = st.columns([0.34, 0.33, 0.33], vertical_alignment="center")
+                    with cc1:
+                        period_choice = st.selectbox(
+                            "차트 기간",
+                            ["3개월", "6개월", "1년", "2년", "전체(최대 5년)"],
+                            index=1 if is_short_term else 3,
+                            key=f"chart_period_{is_short_term}"
+                        )
+                    with cc2:
+                        show_sr = st.toggle("🛡️ 지지·저항선 표시", value=True, key=f"chart_show_sr_{is_short_term}")
+                    with cc3:
+                        show_bb = st.toggle("📏 볼린저 밴드 표시", value=False, key=f"chart_show_bb_{is_short_term}")
+
+                    period_days_map = {"3개월": 90, "6개월": 180, "1년": 365, "2년": 730, "전체(최대 5년)": None}
+                    sel_days = period_days_map.get(period_choice, default_days)
+                    if sel_days is None:
+                        p_df = chart_df.copy()
+                    else:
+                        f_start = max(chart_df.index[0], chart_df.index[-1] - timedelta(days=sel_days))
+                        p_df = chart_df[chart_df.index >= f_start].copy()
+                        if p_df.empty:
+                            p_df = chart_df.tail(60).copy()
+
+                    fig = make_subplots(
+                        rows=3, cols=1, shared_xaxes=True,
+                        row_heights=[0.56, 0.21, 0.23],
+                        vertical_spacing=0.05,
+                        subplot_titles=("주가 · 이동평균선", "RSI (14)", "거래량")
+                    )
+                    if show_bb and 'BB_Upper' in p_df.columns and 'BB_Lower' in p_df.columns:
+                        fig.add_trace(go.Scatter(
+                            x=p_df.index, y=p_df['BB_Upper'], name='BB 상단',
+                            line=dict(color='rgba(100, 149, 237, 0.45)', width=1, dash='dot'),
+                            showlegend=False
+                        ), row=1, col=1)
+                        fig.add_trace(go.Scatter(
+                            x=p_df.index, y=p_df['BB_Lower'], name='볼린저 밴드',
+                            line=dict(color='rgba(100, 149, 237, 0.45)', width=1, dash='dot'),
+                            fill='tonexty', fillcolor='rgba(100, 149, 237, 0.12)'
+                        ), row=1, col=1)
+                    fig.add_trace(go.Candlestick(
+                        x=p_df.index, open=p_df['Open'], high=p_df['High'], low=p_df['Low'], close=p_df['Close'],
+                        name='주가',
+                        increasing_line_color='#ff3333', increasing_fillcolor='#ff3333',
+                        decreasing_line_color='#3366ff', decreasing_fillcolor='#3366ff'
+                    ), row=1, col=1)
+                    for ma, clr, dash in [('MA20', '#FFA726', 'solid'), ('MA60', '#26A69A', 'solid'), ('MA200', '#AB47BC', 'dot')]:
+                        if ma in p_df.columns:
+                            fig.add_trace(go.Scatter(x=p_df.index, y=p_df[ma], name=ma, line=dict(color=clr, width=1.2, dash=dash)), row=1, col=1)
+                    if show_sr:
+                        if sup > 0:
+                            fig.add_hline(
+                                y=sup, line_dash="dash", line_color="#26A69A", line_width=1.2,
+                                annotation_text=f"지지 {sup:,.{decimals}f}", annotation_position="bottom right",
+                                row=1, col=1
+                            )
+                        if res > 0:
+                            fig.add_hline(
+                                y=res, line_dash="dash", line_color="#EF5350", line_width=1.2,
+                                annotation_text=f"저항 {res:,.{decimals}f}", annotation_position="top right",
+                                row=1, col=1
+                            )
+
+                    fig.add_trace(go.Scatter(x=p_df.index, y=p_df['RSI'], name='RSI', line=dict(color='#00BFFF', width=1.6), showlegend=False), row=2, col=1)
+                    fig.add_hline(y=70, line_dash="dot", line_color="rgba(239, 83, 80, 0.65)", line_width=1, row=2, col=1)
+                    fig.add_hline(y=30, line_dash="dot", line_color="rgba(66, 165, 245, 0.65)", line_width=1, row=2, col=1)
+
+                    colors = ['#ff3333' if c >= o else '#3366ff' for c, o in zip(p_df['Close'], p_df['Open'])]
+                    fig.add_trace(go.Bar(x=p_df.index, y=p_df['Volume'], name='거래량', marker_color=colors, showlegend=False), row=3, col=1)
+                    if 'Vol_MA20' in p_df.columns:
+                        fig.add_trace(go.Scatter(
+                            x=p_df.index, y=p_df['Vol_MA20'], name='20일 평균거래량',
+                            line=dict(color='#FFA726', width=1.2, dash='dot')
+                        ), row=3, col=1)
+
+                    fig.update_layout(
+                        height=600,
+                        margin=dict(t=46, b=12, l=8, r=8),
+                        hovermode='x unified',
+                        showlegend=True,
+                        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="left", x=0, font=dict(size=11)),
+                        dragmode=False,
+                        paper_bgcolor='rgba(0,0,0,0)',
+                        plot_bgcolor='rgba(0,0,0,0)'
+                    )
+                    fig.update_xaxes(rangeslider=dict(visible=False), fixedrange=True, showgrid=True, gridcolor='rgba(128,128,128,0.16)')
+                    fig.update_yaxes(fixedrange=True, showgrid=True, gridcolor='rgba(128,128,128,0.16)')
+                    fig.update_yaxes(range=[0, 100], row=2, col=1)
+                    if is_short_term:
+                        fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+
+                    ofig = None
+                    if 'OBV' in p_df.columns:
+                        obv_ma_col = 'OBV_MA10' if is_short_term else 'OBV_MA20'
+                        ofig = go.Figure()
+                        ofig.add_trace(go.Scatter(
+                            x=p_df.index, y=p_df['OBV'], name='OBV',
+                            fill='tozeroy', line=dict(color='#9C27B0', width=1.6),
+                            fillcolor='rgba(156, 39, 176, 0.14)'
+                        ))
+                        if obv_ma_col in p_df.columns:
+                            ofig.add_trace(go.Scatter(
+                                x=p_df.index, y=p_df[obv_ma_col], name=obv_ma_col,
+                                line=dict(color='#FFA726', width=1.4, dash='dot')
+                            ))
+                        ofig.update_layout(
+                            height=360,
+                            margin=dict(t=36, b=12, l=8, r=8),
+                            hovermode='x unified',
+                            showlegend=True,
+                            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, font=dict(size=11)),
+                            dragmode=False,
+                            paper_bgcolor='rgba(0,0,0,0)',
+                            plot_bgcolor='rgba(0,0,0,0)'
+                        )
+                        ofig.update_xaxes(fixedrange=True, showgrid=True, gridcolor='rgba(128,128,128,0.16)')
+                        ofig.update_yaxes(fixedrange=True, showgrid=True, gridcolor='rgba(128,128,128,0.16)')
+                        if is_short_term:
+                            ofig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+
                     c_chart1, c_chart2 = st.tabs(["🕯️ 캔들 & RSI/거래량", "🌊 OBV 누적 자금 흐름"])
                     with c_chart1:
                         st.plotly_chart(fig, use_container_width=True, config=chart_config)
@@ -928,7 +1259,7 @@ if app_menu == "📊 단일 종목 심층 분석":
                 # --- TAB 2: 6대 지표 정밀 진단 & 리포트 ---
                 with tab_indicator:
                     st.markdown("#### 🔬 6대 보조지표 정밀 진단")
-                    st.caption("💡 각 지표 버튼을 클릭하면 초보자도 쉽게 이해할 수 있는 상세 원리와 실전 해석 가이드가 표시됩니다.")
+                    st.caption("💡 각 지표 카드의 '? 원리' 버튼을 클릭하면 초보자도 쉽게 이해할 수 있는 해석 가이드가 열립니다.")
                     desc = {
                         "ADX 추세강도": """주가의 상승/하락 방향과 무관하게 **'추세 자체의 강도(쏠림의 세기)'**를 측정합니다.
 
@@ -951,14 +1282,46 @@ if app_menu == "📊 단일 종목 심층 분석":
 
 • **노이즈(일시적 출렁임)에 털리지 않는 객관적 손절/익절 폭 설정**에 활용"""
                     }
-                    for label, key in [("ADX 추세강도", "ADX"), ("상대 거래량", "VOL"), ("OBV 누적", "OBV"), ("RSI 강도", "RSI"), ("MACD 흐름", "MACD"), ("ATR 변동성", "ATR")]:
-                        cl, cv = st.columns([0.25, 0.75])
-                        with cl.popover(label, use_container_width=True):
-                            st.markdown(desc.get(label, '설명 없음'))
-                        cv.markdown(comments.get(key, '데이터 없음'))
+                    ind_latest = chart_df.iloc[-1]
+                    ind_adx = ind_latest.get('ADX', np.nan)
+                    ind_vr = ind_latest.get('Vol_Ratio', np.nan)
+                    ind_obv_ma_col = 'OBV_MA10' if is_short_term else 'OBV_MA20'
+                    ind_obv = ind_latest.get('OBV', np.nan)
+                    ind_obv_ma = ind_latest.get(ind_obv_ma_col, np.nan)
+                    ind_rsi = ind_latest.get('RSI', np.nan)
+                    ind_macd = ind_latest.get('MACD', np.nan)
+                    ind_sig = ind_latest.get('Signal', np.nan)
+                    ind_atr = ind_latest.get('ATR', np.nan)
+
+                    ind_cards = [
+                        ("ADX 추세강도", "ADX", f"{float(ind_adx):.1f}" if not pd.isna(ind_adx) else "-"),
+                        ("상대 거래량", "VOL", f"{float(ind_vr):.0f}%" if not pd.isna(ind_vr) else "-"),
+                        ("OBV 누적", "OBV", ("기준선 상회 ▲" if float(ind_obv) > float(ind_obv_ma) else "기준선 하회 ▼") if not pd.isna(ind_obv) and not pd.isna(ind_obv_ma) else "-"),
+                        ("RSI 강도", "RSI", f"{float(ind_rsi):.1f}" if not pd.isna(ind_rsi) else "-"),
+                        ("MACD 흐름", "MACD", f"{float(ind_macd - ind_sig):+,.{max(decimals, 1)}f}" if not pd.isna(ind_macd) and not pd.isna(ind_sig) else "-"),
+                        ("ATR 변동성", "ATR", f"{float(ind_atr):,.{decimals}f} {currency}" if not pd.isna(ind_atr) else "-"),
+                    ]
+                    for idx_row in range(0, len(ind_cards), 2):
+                        row_cols = st.columns(2)
+                        for col_obj, (label, key, val_summary) in zip(row_cols, ind_cards[idx_row:idx_row + 2]):
+                            with col_obj:
+                                with st.container(border=True):
+                                    h_col, p_col = st.columns([0.74, 0.26], vertical_alignment="center")
+                                    h_col.markdown(
+                                        f'<div class="sm-ind-head">'
+                                        f'<span class="sm-ind-title">{html.escape(label)}</span>'
+                                        f'<span class="sm-ind-val">{html.escape(val_summary)}</span>'
+                                        f'</div>',
+                                        unsafe_allow_html=True
+                                    )
+                                    with p_col.popover("? 원리", use_container_width=True):
+                                        st.markdown(desc.get(label, '설명 없음'))
+                                    st.markdown(comments.get(key, '데이터 없음'))
+
                     st.divider()
                     st.markdown("#### 🤖 StockMap AI 종합 심층 의견")
-                    st.info(comments.get('AI'))
+                    with st.container(border=True):
+                        st.markdown(comments.get('AI'))
 
                 # --- TAB 3: 통계적 백테스트 & 시뮬레이터 ---
                 with tab_backtest:
@@ -981,7 +1344,7 @@ if app_menu == "📊 단일 종목 심층 분석":
                         st.info("현재 공통 판정 조건을 충족한 셋업이 없습니다. 아래에서는 과거 종합 반등 셋업을 탐색할 수 있습니다.")
                     st.caption("기존 시장 평균 승률은 산출 근거가 확인되지 않아 표시하지 않습니다. 아래 종목별 계산 결과를 확인하세요.")
 
-                    c_sim1, c_sim2 = st.columns([0.65, 0.35])
+                    c_sim1, c_sim2 = st.columns([0.65, 0.35], vertical_alignment="bottom")
                     with c_sim1:
                         sim_setup_type = st.selectbox(
                             "검증할 셋업 선택",
@@ -1006,9 +1369,7 @@ if app_menu == "📊 단일 종목 심층 분석":
                             st.caption(f"'{display_name}'의 과거 전체 차트(최대 5년)에서 신호 익일 시가에 진입하고 왕복 거래비용 0.3%를 차감한 성과입니다.")
                         else:
                             st.caption(f"'{display_name}'의 과거 전체 차트(최대 5년)에서 발생한 동일 조건의 신호 성과를 계산합니다. 신호 확정 종가에 진입한 가정이며 비용·슬리피지 미반영, 중복 보유 기간을 포함한 신호별 통계입니다.")
-                        last_date_str = str(chart_df.index[-1].date()) if hasattr(chart_df.index[-1], 'date') else str(chart_df.index[-1])[:10]
                         sim_btn = st.button("🚀 과거 신호 성과 계산 실행", key="btn_run_sim", use_container_width=True)
-                        data_fingerprint = str(int(pd.util.hash_pandas_object(chart_df, index=True).sum()))
                         sim_cache_key = f"sim_v{SIGNAL_VERSION}_{data_fingerprint}_{ticker_symbol}_{sim_setup_type}_{is_short_term}_{entry_mode}_{cost_pct}_{last_date_str}"
 
                         if sim_btn:
@@ -1027,8 +1388,8 @@ if app_menu == "📊 단일 종목 심층 분석":
                                     st.warning(f"⚠️ 표본 수가 {sim_res['total_trades']}회(10회 미만)로 적어 통계적 유의성이 낮습니다. 참고 지표로만 활용하세요.")
                                 sc1, sc2, sc3, sc4, sc5 = st.columns(5)
                                 indep = sim_res.get('independent_trades', sim_res['total_trades'])
-                                sc1.metric("과거 총 타점", f"{sim_res['total_trades']} 회", f"독립 신호 {indep}회")
-                                sc2.metric("과거 신호 승률", f"{sim_res['win_rate']}%", f"{sim_res['win_trades']}승 {sim_res['loss_trades']}패")
+                                sc1.metric("과거 총 타점", f"{sim_res['total_trades']} 회", f"독립 신호 {indep}회", delta_color="off")
+                                sc2.metric("과거 신호 승률", f"{sim_res['win_rate']}%", f"{sim_res['win_trades']}승 {sim_res['loss_trades']}패", delta_color="off")
                                 sc3.metric("평균 수익률", f"{sim_res['avg_return']:+.2f}%")
                                 pf_disp = "손실 없음" if sim_res.get('loss_trades', 0) == 0 else f"{sim_res['profit_factor']} : 1"
                                 sc4.metric("손익비", pf_disp)
@@ -1037,8 +1398,29 @@ if app_menu == "📊 단일 종목 심층 분석":
                                 if 'recent_trades' in sim_res and sim_res['recent_trades']:
                                     hold_label = "20거래일" if is_short_term else "20주"
                                     st.markdown(f"##### 📋 최근 과거 타점 상세 내역 ({hold_label} 보유 기준)")
+                                    trades_desc = sim_res['recent_trades']
+                                    trade_x = [t['entry_date'] for t in trades_desc]
+                                    trade_y = [t['return_pct'] for t in trades_desc]
+                                    trade_clrs = ['#EF5350' if val >= 0 else '#42A5F5' for val in trade_y]
+                                    tfig = go.Figure(data=[go.Bar(
+                                        x=trade_x, y=trade_y, marker_color=trade_clrs,
+                                        text=[f"{val:+.1f}%" for val in trade_y], textposition='outside'
+                                    )])
+                                    tfig.add_hline(y=0, line_width=1, line_color='rgba(128,128,128,0.45)')
+                                    tfig.update_layout(
+                                        height=220,
+                                        margin=dict(t=20, b=10, l=8, r=8),
+                                        dragmode=False,
+                                        paper_bgcolor='rgba(0,0,0,0)',
+                                        plot_bgcolor='rgba(0,0,0,0)',
+                                        yaxis_title="수익률(%)"
+                                    )
+                                    tfig.update_xaxes(fixedrange=True, type='category')
+                                    tfig.update_yaxes(fixedrange=True, showgrid=True, gridcolor='rgba(128,128,128,0.16)')
+                                    st.plotly_chart(tfig, use_container_width=True, config=chart_config)
+
                                     trade_rows = []
-                                    for t in sim_res['recent_trades']:
+                                    for t in trades_desc:
                                         trade_rows.append({
                                             '진입일': t['entry_date'],
                                             '진입가': f"{t['entry_price']:,.{decimals}f} {currency}",
@@ -1057,7 +1439,7 @@ if app_menu == "📊 단일 종목 심층 분석":
                     st.caption("전문 트레이딩 지식 베이스(캔들 역학, 볼린저, 다이버전스, 리스크 관리)를 실시간 검색(RAG)하여 Gemini AI가 종합 분석합니다.")
                     
                     rag_cache_key = f"rag_report_v{SIGNAL_VERSION}_{data_fingerprint}_{ticker_symbol}_{is_short_term}_{last_date_str}"
-                    c_btn_l, c_btn_r = st.columns([0.3, 0.7])
+                    c_btn_l, c_btn_r = st.columns([0.32, 0.68], vertical_alignment="center")
                     with c_btn_l:
                         gen_btn = st.button("🚀 AI 심층 리포트 생성", key="btn_rag_report", type="primary", use_container_width=True)
                     with c_btn_r:
@@ -1118,10 +1500,70 @@ if app_menu == "📊 단일 종목 심층 분석":
                             st.session_state[rag_cache_key] = rag_result
 
                     if rag_cache_key in st.session_state:
-                        st.markdown("---")
-                        st.markdown(st.session_state[rag_cache_key])
-    else: 
-        st.info("👈 사이드바에서 종목을 검색하여 분석을 시작하세요.")
+                        rag_md = st.session_state[rag_cache_key]
+                        dl_col1, dl_col2 = st.columns([0.75, 0.25], vertical_alignment="center")
+                        dl_col1.caption("📄 생성된 리포트를 마크다운(.md) 파일로 저장할 수 있습니다.")
+                        dl_col2.download_button(
+                            "📥 리포트 다운로드 (.md)",
+                            data=rag_md.encode('utf-8'),
+                            file_name=f"StockMap_{ticker_symbol}_{last_date_str}.md",
+                            mime="text/markdown",
+                            key=f"btn_dl_rag_{ticker_symbol}_{is_short_term}",
+                            use_container_width=True
+                        )
+                        with st.container(border=True):
+                            st.markdown(rag_md)
+    else:
+        st.markdown(
+            '<div class="sm-welcome-hero">'
+            '<div class="sm-welcome-title">📈 StockMap — 퀀트 차트 · 수급 · 백테스트 통합 분석</div>'
+            '<div class="sm-welcome-sub">좌측 사이드바에서 국내외 종목을 검색하거나, 아래 인기 종목을 클릭해 바로 정밀 진단을 시작하세요.</div>'
+            '</div>',
+            unsafe_allow_html=True
+        )
+        st.markdown("#### ⚡ 인기 종목 원클릭 바로 분석")
+        st.caption("🇰🇷 국내 대표 종목")
+        kr_presets = [("삼성전자", "005930"), ("SK하이닉스", "000660"), ("두산에너빌리티", "034020"), ("NAVER", "035420")]
+        kr_cols = st.columns(4)
+        for col_w, (q_name, q_code) in zip(kr_cols, kr_presets):
+            col_w.button(f"📊 {q_name}", key=f"quick_kr_{q_code}", use_container_width=True, on_click=on_recent_click, args=(q_name,))
+
+        st.caption("🇺🇸 미국 대표 종목")
+        us_presets = [("NVDA", "NVDA"), ("AAPL", "AAPL"), ("TSLA", "TSLA"), ("MSFT", "MSFT")]
+        us_cols = st.columns(4)
+        for col_w, (u_name, u_code) in zip(us_cols, us_presets):
+            col_w.button(f"🌎 {u_name}", key=f"quick_us_{u_code}", use_container_width=True, on_click=on_recent_click, args=(u_code,))
+
+        st.divider()
+        st.markdown("#### 🧭 StockMap 3대 핵심 기능")
+        f_col1, f_col2, f_col3 = st.columns(3)
+        with f_col1:
+            with st.container(border=True):
+                st.markdown("##### 📊 단일 종목 심층 분석")
+                st.caption("국면 히스테리시스·ATR 손절/비중·지지/저항·5년 백테스트와 RAG AI 리포트를 한 화면에서 제공합니다.")
+                st.caption("👈 왼쪽 검색창에 종목명이나 티커를 입력하세요.")
+        with f_col2:
+            with st.container(border=True):
+                st.markdown("##### 💎 세력 매집 급등전야 포착")
+                st.caption("바닥권 이평 수렴·거래량 폭증 매집봉·외인/기관 20일 누적·최근 5일 이탈까지 4단계 퀀트로 발굴합니다.")
+                st.button(
+                    "💎 스캐너 열기 →",
+                    key="home_go_smart",
+                    use_container_width=True,
+                    on_click=on_nav_menu_click,
+                    args=("💎 세력 매집 급등전야 포착",)
+                )
+        with f_col3:
+            with st.container(border=True):
+                st.markdown("##### 🎯 200일선 눌림목 포착")
+                st.caption("200일 장기 생명선 우상향 종목 중 -3%~+4% 구간 눌림 지지 후 5일선 돌파 반등을 자동 탐지합니다.")
+                st.button(
+                    "🎯 스캐너 열기 →",
+                    key="home_go_ma200",
+                    use_container_width=True,
+                    on_click=on_nav_menu_click,
+                    args=("🎯 200일선 눌림목 포착",)
+                )
 
 elif app_menu == "💎 세력 매집 급등전야 포착":
     st.subheader("💎 세력 매집 급등전야 발굴 스캐너")
@@ -1156,28 +1598,29 @@ elif app_menu == "💎 세력 매집 급등전야 포착":
             - **최근 5일 이탈 차단**: 20일 누적이 양수여도 최근 5영업일 합산이 순매도 전환 시 `⚠️ 수급 이탈 주의`로 경고 및 최상단 제외
             """)
 
-    c_opt1, c_opt2 = st.columns(2)
-    with c_opt1:
-        mode_choice = st.radio("매집봉 정밀도 설정", [
-            "⚡ 유망 후보 포착 모드 (매집봉 1회 이상 - 조기 발굴)",
-            "💎 다이아몬드 엄격 모드 (매집봉 2회 이상 - 정석)"
-        ], index=0, help="다이아몬드 엄격 모드는 20일 내 매집봉이 2회 이상 발생한 정석 종목만 찾으며, 유망 후보 모드는 이제 막 첫 매집봉이 터진 초기 종목까지 포착합니다.")
-        min_accum = 2 if "2회" in mode_choice else 1
+    with st.container(border=True):
+        c_opt1, c_opt2 = st.columns(2)
+        with c_opt1:
+            mode_choice = st.radio("매집봉 정밀도 설정", [
+                "⚡ 유망 후보 포착 모드 (매집봉 1회 이상 - 조기 발굴)",
+                "💎 다이아몬드 엄격 모드 (매집봉 2회 이상 - 정석)"
+            ], index=0, help="다이아몬드 엄격 모드는 20일 내 매집봉이 2회 이상 발생한 정석 종목만 찾으며, 유망 후보 모드는 이제 막 첫 매집봉이 터진 초기 종목까지 포착합니다.")
+            min_accum = 2 if "2회" in mode_choice else 1
 
-    with c_opt2:
-        scope_choice = st.selectbox("스캔 대상 범위 설정 (시가총액 순)", [
-            "시총 상위 300개 (초고속 스캔, 약 15초)",
-            "시총 상위 600개 (권장 스캔, 약 30초)",
-            "시총 1,000억 이상 전종목 (~1,300개, 약 1분)"
-        ], index=1)
-        if "상위 300개" in scope_choice:
-            scan_limit = 300
-        elif "상위 600개" in scope_choice:
-            scan_limit = 600
-        else:
-            scan_limit = 0
+        with c_opt2:
+            scope_choice = st.selectbox("스캔 대상 범위 설정 (시가총액 순)", [
+                "시총 상위 300개 (초고속 스캔, 약 15초)",
+                "시총 상위 600개 (권장 스캔, 약 30초)",
+                "시총 1,000억 이상 전종목 (~1,300개, 약 1분)"
+            ], index=1)
+            if "상위 300개" in scope_choice:
+                scan_limit = 300
+            elif "상위 600개" in scope_choice:
+                scan_limit = 600
+            else:
+                scan_limit = 0
 
-    scan_run_btn = st.button("🚀 세력 매집 스캐너 가동", type="primary", use_container_width=True)
+        scan_run_btn = st.button("🚀 세력 매집 스캐너 가동", type="primary", use_container_width=True)
 
     cache_key = "smart_money_scan_results_v2"
     if scan_run_btn:
@@ -1277,26 +1720,57 @@ elif app_menu == "💎 세력 매집 급등전야 포착":
             if has_recent5_col:
                 cols_order.append('최근5일 수급')
             cols_order.extend(['외인순매수(20일)', '기관순매수(20일)'])
-            st.dataframe(display_df[cols_order], use_container_width=True, hide_index=True)
 
-            # 포착 종목 즉시 정밀 진단 이동 편의 기능
-            st.markdown("#### 🔎 포착 종목 6대 지표 & 종합 차트 즉시 열람")
-            st.caption("선택한 종목의 정밀 차트와 AI 전략 의견, 백테스트 승률을 바로 조회합니다.")
-            c_sel, c_go = st.columns([0.75, 0.25])
-            with c_sel:
-                selected_stock = st.selectbox(
-                    "종목 선택",
-                    options=df_results['code'].tolist(),
-                    format_func=lambda c: f"{df_results[df_results['code']==c]['name'].iloc[0]} ({c}) - {df_results[df_results['code']==c]['badge'].iloc[0]}"
+            f_col1, f_col2 = st.columns([0.7, 0.3], vertical_alignment="bottom")
+            with f_col1:
+                badge_filter = st.selectbox(
+                    "수급 등급 필터",
+                    ["전체 보기 (기본)", "💎·🔥 메이저 수급 일치만", "⚠️ 수급 이탈 제외"],
+                    index=0,
+                    key="smart_money_badge_filter"
                 )
-            with c_go:
-                st.button(
-                    "📊 해당 종목 분석하기", 
-                    key="btn_go_analysis", 
-                    on_click=on_go_analysis_click, 
-                    args=(selected_stock,), 
+            if badge_filter == "💎·🔥 메이저 수급 일치만":
+                filtered_display_df = display_df[display_df['수급 판정'].astype(str).str.contains('💎|🔥', regex=True)]
+            elif badge_filter == "⚠️ 수급 이탈 제외":
+                filtered_display_df = display_df[~display_df['수급 판정'].astype(str).str.contains('이탈', regex=False)]
+            else:
+                filtered_display_df = display_df
+
+            with f_col2:
+                st.download_button(
+                    "📥 CSV 다운로드",
+                    data=filtered_display_df[cols_order].to_csv(index=False).encode('utf-8-sig'),
+                    file_name=f"stockmap_smart_money_{datetime.now().strftime('%Y%m%d')}.csv",
+                    mime="text/csv",
+                    key="btn_dl_smart_csv",
                     use_container_width=True
                 )
+
+            if filtered_display_df.empty:
+                st.info("선택하신 수급 등급 필터에 해당하는 종목이 없습니다. 필터를 '전체 보기 (기본)'으로 변경해 보세요.")
+            else:
+                st.dataframe(filtered_display_df[cols_order], use_container_width=True, hide_index=True)
+                st.caption("수급 판정 범례: 💎 외인·기관 쌍끌이 | 🔥 메이저 수급 일치 | ⚪ 수급 미미·미확인 | ⚠️ 수급 이탈 주의(최근 5일 순매도)")
+
+            # 포착 종목 즉시 정밀 진단 이동 편의 기능
+            with st.container(border=True):
+                st.markdown("#### 🔎 포착 종목 6대 지표 & 종합 차트 즉시 열람")
+                st.caption("선택한 종목의 정밀 차트와 AI 전략 의견, 백테스트 승률을 바로 조회합니다.")
+                c_sel, c_go = st.columns([0.75, 0.25], vertical_alignment="bottom")
+                with c_sel:
+                    selected_stock = st.selectbox(
+                        "종목 선택",
+                        options=df_results['code'].tolist(),
+                        format_func=lambda c: f"{df_results[df_results['code']==c]['name'].iloc[0]} ({c}) - {df_results[df_results['code']==c]['badge'].iloc[0]}"
+                    )
+                with c_go:
+                    st.button(
+                        "📊 해당 종목 분석하기", 
+                        key="btn_go_analysis", 
+                        on_click=on_go_analysis_click, 
+                        args=(selected_stock,), 
+                        use_container_width=True
+                    )
 
         else:
             if scan_summary.get('total', 0) and scan_summary.get('succeeded') == 0:
@@ -1309,9 +1783,20 @@ elif app_menu == "💎 세력 매집 급등전야 포착":
 elif app_menu == "🎯 200일선 눌림목 포착":
     st.subheader("🎯 200일선 철벽 방어 우량주 스캐너")
     st.markdown("대형 우량주의 장기 우상향 추세(MA200) 속 200일선 핵심 지지 및 5일선 골든크로스 반등 종목을 찾아냅니다.")
-    scan_lim = st.selectbox("스캔 범위 설정 (시총 상위)", [100, 200, 300], index=1)
+    with st.expander("📖 **[필독] 200일선 눌림목 포착 기준 상세**", expanded=False):
+        st.markdown("""
+        - **장기 추세**: 200일 이동평균선(MA200)이 10영업일 전 대비 우상향 중이며 현재 종가가 200일선 위에 안착
+        - **핵심 지지**: 최근 1~2영업일 저가가 200일선 대비 **-3% ~ +4%** 구간까지 눌려 방어 확인
+        - **반등 트리거**: 당일 양봉이면서 5일선 회복/상향 돌파 및 거래량이 직전 20일 평균의 **80% 이상** 유지 (투매 봉 제외)
+        """)
     ma200_cache_key = "ma200_scan_results_v1"
-    if st.button("🚀 스캐너 작동", type="primary", use_container_width=True):
+    with st.container(border=True):
+        c_m200_1, c_m200_2 = st.columns([0.65, 0.35], vertical_alignment="bottom")
+        with c_m200_1:
+            scan_lim = st.selectbox("스캔 범위 설정 (시총 상위)", [100, 200, 300], index=1)
+        with c_m200_2:
+            ma200_run_btn = st.button("🚀 스캐너 작동", type="primary", use_container_width=True)
+    if ma200_run_btn:
         st.session_state.pop(ma200_cache_key, None)
         st.session_state[ma200_cache_key] = scan_200_pullback(top_n=scan_lim)
 
@@ -1327,30 +1812,56 @@ elif app_menu == "🎯 200일선 눌림목 포착":
                     st.dataframe(pd.DataFrame(scan_summary['errors']), hide_index=True)
         if not res_df.empty:
             st.success(f"🎉 {len(res_df)}개의 종목을 포착했습니다.")
+
+            def _safe_pct(val):
+                try:
+                    return float(str(val).replace('%', '').replace('+', '').strip())
+                except Exception:
+                    return np.nan
+
+            disp_vals = res_df['200일선 이격도'].apply(_safe_pct) if '200일선 이격도' in res_df.columns else pd.Series(dtype=float)
+            chg_vals = res_df['당일 등락률'].apply(_safe_pct) if '당일 등락률' in res_df.columns else pd.Series(dtype=float)
+            k200_1, k200_2, k200_3 = st.columns(3)
+            k200_1.metric("총 포착 종목", f"{len(res_df)} 개")
+            k200_2.metric("평균 200일선 이격도", f"{disp_vals.mean():+.1f}%" if not disp_vals.dropna().empty else "-")
+            k200_3.metric("평균 당일 등락률", f"{chg_vals.mean():+.2f}%" if not chg_vals.dropna().empty else "-")
+
             disp_df = res_df.copy()
             if '현재가' in disp_df.columns:
                 disp_df['현재가'] = disp_df['현재가'].apply(lambda x: f"{x:,} 원" if isinstance(x, (int, float)) else str(x))
             if '200일선' in disp_df.columns:
                 disp_df['200일선'] = disp_df['200일선'].apply(lambda x: f"{x:,} 원" if isinstance(x, (int, float)) else str(x))
+
+            dl_m1, dl_m2 = st.columns([0.72, 0.28], vertical_alignment="bottom")
+            dl_m1.caption("200일선 우상향 지지 후 5일선 반등에 성공한 우량주 목록입니다.")
+            dl_m2.download_button(
+                "📥 CSV 다운로드",
+                data=disp_df.to_csv(index=False).encode('utf-8-sig'),
+                file_name=f"stockmap_ma200_pullback_{datetime.now().strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                key="btn_dl_ma200_csv",
+                use_container_width=True
+            )
             st.dataframe(disp_df, use_container_width=True, hide_index=True)
 
             if '종목코드' in res_df.columns and '종목명' in res_df.columns:
-                st.markdown("#### 🔎 포착 종목 정밀 차트 즉시 열람")
-                c_sel2, c_go2 = st.columns([0.75, 0.25])
-                with c_sel2:
-                    sel_200 = st.selectbox(
-                        "종목 선택",
-                        options=res_df['종목코드'].tolist(),
-                        format_func=lambda c: f"{res_df[res_df['종목코드']==c]['종목명'].iloc[0]} ({c})",
-                        key="sel_ma200_stock"
-                    )
-                with c_go2:
-                    st.button(
-                        "📊 해당 종목 분석하기",
-                        key="btn_go_ma200_analysis",
-                        on_click=on_go_analysis_click,
-                        args=(sel_200,),
-                        use_container_width=True
-                    )
+                with st.container(border=True):
+                    st.markdown("#### 🔎 포착 종목 정밀 차트 즉시 열람")
+                    c_sel2, c_go2 = st.columns([0.75, 0.25], vertical_alignment="bottom")
+                    with c_sel2:
+                        sel_200 = st.selectbox(
+                            "종목 선택",
+                            options=res_df['종목코드'].tolist(),
+                            format_func=lambda c: f"{res_df[res_df['종목코드']==c]['종목명'].iloc[0]} ({c})",
+                            key="sel_ma200_stock"
+                        )
+                    with c_go2:
+                        st.button(
+                            "📊 해당 종목 분석하기",
+                            key="btn_go_ma200_analysis",
+                            on_click=on_go_analysis_click,
+                            args=(sel_200,),
+                            use_container_width=True
+                        )
         else:
             st.warning("조건에 일치하는 종목이 없습니다.")
